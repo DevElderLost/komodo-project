@@ -1,0 +1,12 @@
+# Credits and licences
+
+This project is licensed under the **GNU GPL v3** (see `LICENSE`).
+
+- `recomp/` (the x86-64 to ARM64 translator) and the idea of translating the PC game's own code instead of emulating Windows come from
+  **[aziib/runefactory4special-androidport](https://github.com/aziib/runefactory4special-androidport)** (GPLv3). The files were copied and then changed here:
+  loader for any number of modules, a bigger image, delay-load imports, GCC/MinGW jump tables, and a different command line tool.
+- `third_party/zydis`: [Zydis](https://github.com/zyantific/zydis) (MIT).
+- Not included in this repository: the game (Durango: Wild Lands), Unity, Mono, Wwise and **DXVK**
+  ([doitsujin/dxvk](https://github.com/doitsujin/dxvk), zlib licence). You bring your own copy of the game files.
+
+This is a fan project. It is not made, approved or supported by the makers of Durango or by Unity.
