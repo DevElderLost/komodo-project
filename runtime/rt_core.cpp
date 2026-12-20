@@ -1,0 +1,239 @@
+#include "rt.h"
+#include <atomic>
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <mutex>
+#include <vector>
+#ifdef __ANDROID__
+#include <android/log.h>
+#endif
+Config cfg;
+static std::recursive_mutex g_logm;
+void rlog(const char* f, ...) {
+  std::lock_guard<std::recursive_mutex> l(g_logm);
+  va_list a;
+#ifdef __ANDROID__
+  va_start(a, f); __android_log_vprint(ANDROID_LOG_INFO, "komodo", f, a); va_end(a);
+#endif
+  va_start(a, f); vfprintf(stderr, f, a); va_end(a); fputc('\n', stderr); fflush(stderr);
+}
+static Recomp* R;
+static u32 g_noHooks[64];
+const Recomp& rt_recomp() { return *R; }
+static const u8* g_code;
+static u32* g_table;
+static std::vector<const Shim*> g_shim;
+
+// ---- guest heap: size classes, four steps per doubling
+static const u64 ARENA = 0x200000000ull;
+static const size_t ARENA_SIZE = 3ull << 30;
+static u8* g_cur; static u8* g_end;
+static std::mutex g_heap;
+static std::vector<void*> g_free[200];
+struct Hdr { u64 size; u32 cls; u32 magic; };
+static int clsOf(size_t n, size_t& sz) {
+  if (n <= 64) { int c = (int)((n + 15) / 16); sz = c * 16; return c; }
+  int b = 6; while ((size_t(2) << b) < n) b++;   // 2^b < n <= 2^(b+1)
+  size_t step = size_t(1) << (b - 2), k = (n - (size_t(1) << b) + step - 1) / step;
+  sz = (size_t(1) << b) + k * step;
+  return 4 + (b - 6) * 4 + (int)k;
+}
+void* galloc(size_t n, size_t align) {
+  if (align > 16) {  // over-allocate; the header in front of the aligned block points back
+    u8* p = (u8*)galloc(n + align + 32);
+    u8* q = (u8*)(((u64)p + 32 + align - 1) & ~(u64)(align - 1));
+    Hdr* h = (Hdr*)(q - 16);
+    h->size = (u64)p; h->cls = (u32)n; h->magic = 0xA11A11A1;
+    return q;
+  }
+  size_t sz;
+  int c = clsOf(n ? n : 1, sz);
+  std::lock_guard<std::mutex> l(g_heap);
+  if (!g_cur) { g_cur = (u8*)host_reserve(ARENA, ARENA_SIZE); g_end = g_cur + ARENA_SIZE; }
+  if (!g_free[c].empty()) { void* p = g_free[c].back(); g_free[c].pop_back(); ((Hdr*)p)[-1].size = n; return p; }
+  if (g_cur + sz + 16 > g_end) fatal("guest heap exhausted (%zu bytes requested)", n);
+  Hdr* h = (Hdr*)g_cur;
+  h->size = n; h->cls = c; h->magic = 0x6EA9;
+  g_cur += sz + 16;
+  return h + 1;
+}
+size_t gsize(void* p) { Hdr* h = (Hdr*)p - 1; return h->magic == 0xA11A11A1 ? h->cls : (size_t)h->size; }
+void gfree(void* p) {
+  if (!p) return;
+  Hdr* h = (Hdr*)p - 1;
+  if (h->magic == 0xA11A11A1) { h->magic = 0; gfree((void*)h->size); return; }
+  if (h->magic != 0x6EA9) { rlog("free of unknown block %p", p); return; }
+#ifndef __ANDROID__
+  static const bool fill = getenv("RT_FILL");  // test: whatever still uses this block fails at once
+  if (fill) { size_t n = h->cls <= 4 ? h->cls * 16 : (((size_t)64 << ((h->cls - 4) / 4)) / 4) * (4 + (h->cls - 4) % 4); memset(p, 0xDD, n); }
+#endif
+  std::lock_guard<std::mutex> l(g_heap);
+  g_free[h->cls].push_back(p);
+}
+bool greadable(u64 p) { return (p >= ARENA && p < ARENA + ARENA_SIZE - 65536) || (R && p >= Recomp::BASE && p < Recomp::BASE + R->image.size() - 65536); }
+const char* gstr(const char* s) {
+  static std::mutex m; static std::unordered_map<std::string, char*> t;
+  if (!s) return nullptr;
+  std::lock_guard<std::mutex> l(m);
+  auto& p = t[s];
+  if (!p) { p = (char*)galloc(strlen(s) + 1); strcpy(p, s); }
+  return p;
+}
+
+// ---- threads
+static thread_local Thread* t_self;
+static std::atomic<u32> g_tid{1000};
+static u32 tlsCallbacks(u32 reason) {
+  for (auto& m : R->mods) {
+    if (!m.tls) continue;
+    u64* d = (u64*)(Recomp::BASE + m.tls);
+    if (d[3]) for (u64* cb = (u64*)d[3]; *cb; cb++) guest_call(*cb, {Recomp::BASE + m.rva, reason, 0});
+  }
+  return 0;
+}
+Thread* self() {
+  if (t_self) return t_self;
+  Thread* t = new Thread{};
+  t_self = t;
+  t->id = g_tid++;
+  t->ctx = (Ctx*)galloc(4096, 4096);
+  memset(t->ctx, 0, 4096);
+  const size_t SS = 2 << 20;
+  t->stack = (u8*)galloc(SS, 4096);
+  t->teb = (u8*)galloc(0x2000, 4096);
+  memset(t->teb, 0, 0x2000);
+  *(u64*)(t->teb + 0x08) = (u64)t->stack + SS;
+  *(u64*)(t->teb + 0x10) = (u64)t->stack;
+  *(u64*)(t->teb + 0x30) = (u64)t->teb;
+  *(u64*)(t->teb + 0x48) = t->id;
+  u64* slots = (u64*)galloc(64 * 8);
+  memset(slots, 0, 64 * 8);
+  *(u64*)(t->teb + 0x58) = (u64)slots;
+  int ix = 0;
+  for (auto& m : R->mods) {
+    if (!m.tls) continue;
+    u64* d = (u64*)(Recomp::BASE + m.tls);
+    size_t n = d[1] - d[0], z = (u32)d[4];
+    u8* b = (u8*)galloc(n + z + 16);
+    memcpy(b, (void*)d[0], n); memset(b + n, 0, z);
+    slots[ix] = (u64)b;
+    *(u32*)d[2] = ix++;
+  }
+  Ctx* c = t->ctx;
+  c->teb = (u64)t->teb;
+  c->imageBase = Recomp::BASE; c->codeBase = (u64)g_code; c->table = (u64)g_table;
+  c->hostcall = g_hostcallAddr; c->trap = g_trapAddr; c->hookOn = (u64)g_noHooks; c->skip = 0;
+  c->gpr[4] = (u64)t->stack + SS - 0x100;
+  static std::atomic<bool> first{true};
+  tlsCallbacks(first.exchange(false) ? 1 : 2);
+  return t;
+}
+u64 rva(u64 va) { return va - Recomp::BASE; }
+u64 guest_call(u64 va, std::initializer_list<u64> args) {
+  Thread* t = self();
+  Ctx* c = t->ctx;
+  u64 off = rva(va);
+  if (off >= Recomp::SPAN || !g_table[off]) fatal("call to address that is not translated code: %llx", (unsigned long long)va);
+  u64 save[16]; u8 sx[16][16];
+  memcpy(save, c->gpr, sizeof save); memcpy(sx, c->xmm, sizeof sx);
+  static const int r[4] = {1, 2, 8, 9};
+  u64 sp = ((c->gpr[4] - 0x80) & ~15ull) - 0x20 - 8 * ((args.size() + 1) & ~1ull);
+  int i = 0;
+  for (u64 a : args) { if (i < 4) c->gpr[r[i]] = a; else *(u64*)(sp + 8 * i) = a; i++; }
+  sp -= 8;
+  *(u64*)sp = 0;
+  c->gpr[4] = sp;
+  t->depth++;
+  host_run(c, va, g_code + g_table[off], t->depth);
+  t->depth--;
+  u64 ret = c->gpr[0];
+  memcpy(c->gpr, save, sizeof save); memcpy(c->xmm, sx, sizeof sx);
+  return ret;
+}
+
+// ---- calls out of translated code
+static void dumpState(Ctx* c) {
+  static const char* n[16] = {"rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"};
+  char b[1024]; int k = 0;
+  for (int i = 0; i < 16; i++) k += snprintf(b + k, sizeof b - k, "%s=%llx ", n[i], (unsigned long long)c->gpr[i]);
+  rlog("%s", b);
+  u64 top = (u64)self()->stack + (2 << 20);
+  k = snprintf(b, sizeof b, "possible callers:");
+  int cnt = 0;
+  for (u64 p = c->gpr[4] & ~7ull; p >= (u64)self()->stack && p < top && cnt < 24; p += 8) {
+    u64 v = *(u64*)p - Recomp::BASE;
+    if (v < Recomp::THUNKS && v > 5 && g_table[v] && (((u8*)Recomp::BASE)[v - 5] == 0xE8 || ((u8*)Recomp::BASE)[v - 6] == 0xFF || ((u8*)Recomp::BASE)[v - 2] == 0xFF || ((u8*)Recomp::BASE)[v - 3] == 0xFF)) { k += snprintf(b + k, sizeof b - k, " %llx", (unsigned long long)v); cnt++; }
+  }
+  rlog("%s", b);
+}
+void fatal(const char* f, ...) {
+  va_list a; va_start(a, f); char b[2048]; vsnprintf(b, sizeof b, f, a); va_end(a);
+  rlog("FATAL: %s", b);
+  if (t_self && t_self->ctx) dumpState(t_self->ctx);
+  fflush(stderr);
+  std::_Exit(3);
+}
+std::unordered_map<std::string, Shim>& shims() { static std::unordered_map<std::string, Shim> s; return s; }
+static std::vector<std::atomic<u32>>* g_count;
+u32 g_lastImport;
+// Which system function each thread is in (top bit: still inside it) and who called it; printed when the picture stops
+struct Where { std::atomic<u32> imp{0}, from{0}, n{0}; };
+static Where g_where[256];
+void rt_where() {
+  for (int i = 0; i < 256; i++) if (u32 n = g_where[i].n) { u32 m = g_where[i].imp; rlog("thread %d: %s %s from %x, %u calls", i, m >> 31 ? "inside" : "after", R->imports[m & 0x7fffffff].name.c_str(), g_where[i].from.load(), n); }
+}
+extern "C" void rt_hostcall(Ctx* c, u32 i) {
+  if (i >= 0x10000) { rt_emulate(c, i - 0x10000); return; }
+  g_lastImport = i;
+  if (i >= g_shim.size()) fatal("bad import index %u", i);
+  const Import& m = R->imports[i];
+  if (cfg.trace && (*g_count)[i]++ < 3) rlog("[%u] %s (from %llx)", self()->id, m.name.c_str(), (unsigned long long)(*(u64*)c->gpr[4] - Recomp::BASE));
+  if (!g_shim[i]) {
+    if (cfg.strict) fatal("missing function %s!%s", m.dll.c_str(), m.name.c_str());
+    static std::mutex mm; static std::vector<bool> seen;
+    { std::lock_guard<std::mutex> l(mm); if (seen.size() <= i) seen.resize(R->imports.size()); if (!seen[i]) { seen[i] = true; rlog("UNIMPLEMENTED %s!%s (from %llx)", m.dll.c_str(), m.name.c_str(), (unsigned long long)(*(u64*)c->gpr[4] - Recomp::BASE)); } }
+    c->gpr[0] = 0;
+    return;
+  }
+  Where& w = g_where[self()->id & 255]; w.n++; w.from = (u32)(*(u64*)c->gpr[4] - Recomp::BASE); w.imp = i | 1u << 31;
+  (*g_shim[i])(c);
+  w.imp = i;
+}
+extern "C" void rt_trap(Ctx* c, u64 va) {
+  u64 o = rva(va);
+  if (o < Recomp::THUNKS) { u8* p = (u8*)va; fatal("translated code stopped at %llx (bytes %02x %02x %02x %02x)", (unsigned long long)o, p[0], p[1], p[2], p[3]); }
+  fatal("jump to bad address %llx", (unsigned long long)va);
+}
+
+bool rt_start(Recomp& r, std::string& err) {
+  R = &r;
+  u8* img = (u8*)host_reserve(Recomp::BASE, Recomp::SPAN);
+  if ((u64)img != Recomp::BASE) { err = "cannot place the game image"; return false; }
+  memcpy(img, r.image.data(), r.image.size());
+  g_table = (u32*)galloc((size_t)Recomp::SPAN * 4, 4096);
+  for (auto& m : r.map) g_table[m.first] = m.second;
+  size_t codeLen = (r.code.size() * 4 + 65535) & ~size_t(65535);  // whole pages: the Android host makes them read and execute only
+  u8* code = (u8*)galloc(codeLen, 65536);
+  memcpy(code, r.code.data(), r.code.size() * 4);
+  host_code(code, codeLen);
+  g_code = code;
+  reg_win(); reg_crt(); reg_shell();
+  g_count = new std::vector<std::atomic<u32>>(r.imports.size());
+  int missing = 0;
+  for (auto& m : r.imports) {
+    auto it = shims().find(m.name);
+    if (it == shims().end()) { if (cfg.verbose) rlog("no implementation yet: %s!%s", m.dll.c_str(), m.name.c_str()); missing++; }
+    g_shim.push_back(it == shims().end() ? nullptr : &it->second);
+  }
+  rlog("imports %zu, not implemented %d", r.imports.size(), missing);
+  self();
+  for (size_t k = r.mods.size(); k-- > 1;) {
+    u64 ok = guest_call(Recomp::BASE + r.mods[k].entry, {Recomp::BASE + r.mods[k].rva, 1, 0});
+    if (!(u32)ok) { err = "library start failed: " + r.mods[k].path; return false; }
+    rlog("started %s", r.mods[k].path.c_str());
+  }
+  u64 code0 = guest_call(Recomp::BASE + r.mods[0].entry);
+  rlog("game returned %llu", (unsigned long long)code0);
+  return true;
+}

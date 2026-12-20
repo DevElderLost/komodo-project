@@ -21,6 +21,7 @@ void flagsOf(const Insn& x, uint32_t& rd, uint32_t& wr, uint32_t& kill) {
   wr = cvtf(f->modified | f->set_0 | f->set_1 | f->undefined);
   kill = wr;
   switch (x.i.mnemonic) {
+    I(PUSHFQ): rd = 0; break;  // emulated by the runtime, which does not model individual flags
     I(SHL): I(SHR): I(SAR): I(ROL): I(ROR):
       if (x.o[1].type == ZYDIS_OPERAND_TYPE_REGISTER) kill = 0;  // count may be zero
       else if ((x.o[1].imm.value.u & (x.o[0].size == 64 ? 63 : 31)) == 0) wr = kill = 0;
@@ -424,6 +425,30 @@ void Emit::imul23() {
   a.addsub(0, 1, 1, ZR, ZR, S2);
   if (live & FO) { a.mrs(T1); a.bfi(1, T1, S2, 28, 1); a.msr(T1); }
 }
+// lock cmpxchg16b [m]: compare rdx:rax with the 16 bytes at m; equal: store rcx:rbx and ZF=1, else load them into rdx:rax and ZF=0.
+// Only ZF changes, so the other flags are put back after the compare.
+void Emit::cmpxchg16b() {
+  auto& d = x->o[0];
+  if (!rmwAddr(d)) { fail(); return; }
+  const uint32_t DMB = 0xD5033BBFu;
+  a.mrs(S2);
+  a.w(DMB);
+  size_t top = a.pos();
+  a.w(0xC87F8000u | S1 << 10 | S3 << 5 | S0);              // ldaxp x19, x20, [x22]
+  a.addsub(1, 1, 1, ZR, S0, 0);                            // cmp x19, rax
+  a.w(0xFA400000u | 2u << 16 | 0u << 12 | S1 << 5 | 0);    // ccmp x20, rdx, #0, eq
+  size_t ne = a.bc(NE);
+  a.w(0xC8208000u | S4 << 16 | 1u << 10 | S3 << 5 | 3);    // stlxp w23, rbx, rcx, [x22]
+  a.patch(a.cbz(0, 1, S4), top);
+  size_t dn = a.b();
+  a.here(ne);
+  a.w(0xD5033F5Fu);                                        // clrex
+  a.mov(1, 0, S0); a.mov(1, 2, S1);
+  a.here(dn);
+  a.w(DMB);
+  a.mrs(T1); a.lsr(1, T1, T1, 30); a.bfi(1, S2, T1, 30, 1); a.msr(S2);
+  outKind = KInt; self = true;
+}
 void Emit::atomic() {
   auto m = x->i.mnemonic;
   auto& d = x->o[0];
@@ -508,7 +533,7 @@ bool Emit::go() {
   auto& o = x->o;
   auto M = x->i.mnemonic;
   int b = o[0].size, sf = b == 64;
-  if (x->i.attributes & ZYDIS_ATTRIB_HAS_LOCK) { atomic(); return ok; }
+  if (x->i.attributes & ZYDIS_ATTRIB_HAS_LOCK) { if (M == ZYDIS_MNEMONIC_CMPXCHG16B) cmpxchg16b(); else atomic(); return ok; }
   switch (M) {
     I(NOP): I(ENDBR64): I(PREFETCHT0): I(PREFETCHNTA): I(PREFETCHW): I(CLD): I(PAUSE): I(FWAIT): break;
     I(MFENCE): I(LFENCE): I(SFENCE): a.w(0xD5033BBF); break;
@@ -639,6 +664,7 @@ bool Emit::go() {
       break;
     I(XADD): { if (live) { fail(); break; } int l = rmwLoad(o[0], b, S0), r = rv(o[1], b, S2); a.addsub(sf, 0, 0, S1, l, r); a.mov(1, S0, l); wr(o[1], b, S0); rmwStore(o[0], b, S1); break; }
     I(CMPXCHG): atomic(); break;
+    I(CMPXCHG16B): cmpxchg16b(); break;
     I(STOSB): I(STOSW): I(STOSD): I(STOSQ): I(MOVSB): I(MOVSW): I(MOVSQ): strop(); break;
     I(MOVSD): if (isv(o[0]) || isv(o[1])) vecinsn(); else strop(); break;
     I(CPUID): {  // reports baseline SSE2 only so that feature-checked paths stay simple

@@ -82,6 +82,7 @@ struct Emit {
   void muldiv();
   void imul23();
   void atomic();
+  void cmpxchg16b();
   void strop();
 
   // vector

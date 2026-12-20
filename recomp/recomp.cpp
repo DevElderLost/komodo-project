@@ -32,7 +32,6 @@ bool Recomp::single(const uint8_t* b, int n, u32 rva, u32 liveOut, std::vector<u
 bool Recomp::load(const std::vector<std::string>& paths, std::string& err) {
   image.assign(SPAN, 0);
   u32 at = 0;
-  std::map<std::string, u32> exports;
   std::map<std::string, int> impIdx;
   std::vector<std::vector<uint8_t>> files;
   fp = 1469598103934665603ull;  // FNV-1a over every module: names the translation cache
@@ -125,6 +124,15 @@ bool Recomp::load(const std::vector<std::string>& paths, std::string& err) {
       if (!(rdv<u32>(image, o) & 1)) continue;  // only the RVA form (every compiler since VS 2002)
       bind(m, (char*)&image[m.rva + rdv<u32>(image, o + 4)], rdv<u32>(image, o + 16), rdv<u32>(image, o + 12));
     }
+  }
+  // Functions that are only looked up at run time (GetProcAddress): thunks for every name in `dyn`, under the dll name "dynamic".
+  for (auto& n : dyn) {
+    for (char c : n) fp = (fp ^ (uint8_t)c) * 1099511628211ull;
+    fp = (fp ^ 0xff) * 1099511628211ull;
+    std::string key = "dynamic!" + n;
+    if (impIdx.count(key)) continue;
+    impIdx[key] = (int)imports.size();
+    imports.push_back({"dynamic", n, THUNKS + 16 * (uint32_t)imports.size(), false});
   }
   return true;
 }
@@ -263,6 +271,25 @@ void Recomp::translate() {
       if (o != lo[k] || in != li[k]) { lo[k] = (uint8_t)o; li[k] = (uint8_t)in; ch = true; }
     }
   }
+  if (const char* why = getenv("RC_WHY")) {  // debugging aid: who needs the parity flag after the instruction at this rva?
+    u32 target = (u32)strtoul(why, 0, 16);
+    int s0 = idx(target);
+    if (s0 >= 0) {
+      std::vector<int> stack; std::vector<char> vis(n, 0);
+      { int j; if (!nd[s0].term && (j = idx(nd[s0].next)) >= 0 && (li[j] & FP)) stack.push_back(j); if (nd[s0].target && !nd[s0].call && (j = idx(nd[s0].target)) >= 0 && (li[j] & FP)) stack.push_back(j); }
+      printf("why: lo=%x li=%x at %x\n", lo[s0], li[s0], target);
+      while (!stack.empty()) {
+        int k = stack.back(); stack.pop_back();
+        if (vis[k]) continue; vis[k] = 1;
+        Node& q = nd[k];
+        if (fr[k] & FP) { Insn y; decode(&image[q.rva], 15, y); printf("  reads parity at %x: %s\n", q.rva, ZydisMnemonicGetString(y.i.mnemonic)); continue; }
+        if (fk[k] & FP) continue;
+        int j;
+        if (!q.term && (j = idx(q.next)) >= 0 && (li[j] & FP)) stack.push_back(j);
+        if (q.target && !q.call && (j = idx(q.target)) >= 0 && (li[j] & FP)) stack.push_back(j);
+      }
+    }
+  }
   std::vector<int8_t> ki(n, KNone);  // forward: flag layout on entry
   for (bool ch = true; ch;) {
     ch = false;
@@ -360,6 +387,13 @@ void Recomp::translate() {
       A.movi(1, T1, q.rva); A.addsub(1, 0, 0, T1, IB, T1);
       size_t t = A.bl(); A.patch(t, trapStub);
     };
+    if (M == ZYDIS_MNEMONIC_CPUID || M == ZYDIS_MNEMONIC_PUSHFQ || M == ZYDIS_MNEMONIC_POPFQ) {  // the runtime emulates these, see rt_emu.cpp
+      u32 id = M == ZYDIS_MNEMONIC_CPUID ? 0xF001 : M == ZYDIS_MNEMONIC_PUSHFQ ? 0xF002 : 0xF003;
+      A.w(0xD53B4200u | S0); A.mov(1, S1, LR); A.movi(0, T1, 0x10000 + id);  // keep the flags and the return address
+      size_t s = A.bl(); A.patch(s, hookStub);
+      A.w(0xD51B4200u | S0); A.mov(1, LR, S1);
+      continue;
+    }
     bool conflict = ki[i] == KBad && fr[i];
     if (auto h = hookAt.find(q.rva); h != hookAt.end() && !conflict) {
       A.lsu(3, 0, 1, T1, CX, 0x1B8); A.lsu(2, 0, 1, T1, T1, h->second->id * 4);
@@ -425,7 +459,10 @@ void Recomp::translate() {
 // ---- translation cache -------------------------------------------------------------------------------------------
 // The result of translate() depends only on the module bytes and on this build of the translator, so it can be stored
 // and loaded on the next start (11 s and 750 MB of temporary memory on a phone become a file read).
-static const char kBuild[] = "komodo-rc1 " __DATE__ " " __TIME__;
+#ifndef RC_BUILD_ID
+#define RC_BUILD_ID __DATE__ " " __TIME__
+#endif
+static const char kBuild[] = "komodo-rc1 " RC_BUILD_ID;
 bool Recomp::saveCache(const std::string& path) {
   std::string tmp = path + ".tmp";
   FILE* f = fopen(tmp.c_str(), "wb");
@@ -443,16 +480,20 @@ bool Recomp::saveCache(const std::string& path) {
 }
 // Call after load() (which sets fp) and instead of translate(). False if the file is missing, old, or for other input.
 bool Recomp::loadCache(const std::string& path) {
+  cacheWhy.clear();
   FILE* f = fopen(path.c_str(), "rb");
-  if (!f) return false;
+  if (!f) { cacheWhy = "no cache file yet"; return false; }
   auto r = [&](void* p, size_t n) { return fread(p, 1, n, f) == n; };
   uint64_t v = 0;
   auto r64 = [&]() { if (!r(&v, 8)) v = ~0ull; return v; };
   char mg[4];
   bool ok = r(mg, 4) && !memcmp(mg, "KRC1", 4);
+  if (!ok) cacheWhy = "not a cache file";
   uint64_t bl = ok ? r64() : 0;
   std::string b(ok && bl < 256 ? bl : 0, 0);
-  ok = ok && bl < 256 && r(b.data(), b.size()) && b == kBuild && r64() == fp;
+  ok = ok && bl < 256 && r(b.data(), b.size());
+  if (ok && b != kBuild) { cacheWhy = "written by another build of the app"; ok = false; }
+  if (ok && r64() != fp) { cacheWhy = "game files are not the same as when it was written"; ok = false; }
   Recomp t;  // fill a scratch copy first, so a bad file leaves this object untouched
   if (ok) { t.enterOff = (uint32_t)r64(); t.st.insns = r64(); t.st.unhandled = r64(); t.st.tables = r64(); t.st.tableTargets = r64(); t.st.kindConflicts = r64(); }
   uint64_t nm = ok ? r64() : 0;
@@ -471,7 +512,7 @@ bool Recomp::loadCache(const std::string& path) {
   ok = ok && n < (1u << 27); if (ok) { t.map.resize(n); ok = r(t.map.data(), n * 8); }
   ok = ok && r(mg, 4) && !memcmp(mg, "END!", 4);
   fclose(f);
-  if (!ok) return false;
+  if (!ok) { if (cacheWhy.empty()) cacheWhy = "file is cut short or damaged"; return false; }
   // the thunks of the imports are part of map, but load() decides their rva: they must agree with this file
   enterOff = t.enterOff; st = std::move(t.st); missRva = std::move(t.missRva); code = std::move(t.code); map = std::move(t.map);
   return true;

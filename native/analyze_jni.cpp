@@ -54,6 +54,7 @@ static std::string run(const std::string& dir, const std::string& outDir, bool u
   auto t1 = std::chrono::steady_clock::now();
   std::string cachePath = outDir + "/translation.cache";
   bool hit = useCache && !outDir.empty() && r->loadCache(cachePath);
+  line(hit ? "cache: hit" : useCache ? "cache: miss (%s)" : "cache: not used (button pressed)", r->cacheWhy.c_str());
   if (!hit) {
     r->translate();
     if (!outDir.empty()) line("cache %s (%s)", r->saveCache(cachePath) ? "saved" : "NOT saved", cachePath.c_str());

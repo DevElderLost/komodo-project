@@ -8,23 +8,20 @@ Honest size: milestones 1 to 4 are a lot of work and milestone 4 (Mono JIT) can 
 - Needed from the first run: the report text (copy it from the app) so that the real memory and time on a phone are known.
 
 ## M1 - start UnityPlayer
-Done so far: translation cache (see `docs/device-report.md`), the indirect jump range bug for images above 32 MB, `pshufb`, `psadbw` (fuzzed against Unicorn, 0 differences), `rcpps`/`rsqrtps` (ARM estimate, about 0.1% off, NaN sign differs).
-MMX forms are refused on purpose (they go to the trap).
-Still open: `rep cmpsb/scasb`, x87, `pushfq/popfq`, `cmpxchg16b`, 894 indirect jumps without table, and the run-time address table
-(now 4 bytes per image byte, about 180 MB touched; a bitmap with rank counts would need about 30 MB).
 - Take `runtime/rt_core.cpp`, `rt_crt.cpp`, `rt_win.cpp` from aziib's repo as the base (GPLv3) and cut out the Rune Factory parts.
 - Emitters: `rep cmpsb/scasb`, `pshufb`, `rcpps/rsqrtps`, `psadbw`, x87 subset, `pushfq/popfq`, `cmpxchg16b`. Check each with `recomp/fuzz.py` (Unicorn).
 - CPUID that reports SSE2 only (no SSE4/AVX/AES/SHA/BMI).
 - Stubs for the imports in `docs/imports-m0.txt`, starting with kernel32 and the CRT. Run until `UnityMain` asks for a window.
+
+### M1 status
+Reached: all modules start and UnityPlayer prints its own log line. See `docs/DEV-LOOP.md`. Next: the game data folder, then window and graphics (M2, M3).
 
 ## M2 - window, input, files
 - user32 window/message loop on SDL or `ANativeWindow`. Keyboard/mouse/gamepad from touch and HID.
 - Game data from the folder on storage (`Durango_Data`), saves in app storage.
 
 ## M3 - Vulkan through DXVK
-- Load DXVK's `d3d11.dll` and `dxgi.dll` as extra modules (they translate to ~99.96%). Use the **x64** DLLs of the version that works in Winlator (2.4.1; the gplasync build avoids shader-compile stutter).
-  The arm64ec DLLs are ARM64 code and are not usable here. DXVK 1.10.3 (needs only Vulkan 1.1) is the fallback if the stock driver is enough.
-- Quick test for the owner: Winlator with DXVK 1.10.3 and the stock driver. If it runs, the first native build can skip loading Turnip.
+- Load DXVK's `d3d11.dll` and `dxgi.dll` as extra modules (they translate to ~99.97%).
 - `LoadLibrary("vulkan-1.dll")` returns a fake handle; `GetProcAddress("vk...")` and `vkGetInstanceProcAddr` return thunks that call the phone's `libvulkan.so`
   (one generic shim: first four arguments from RCX, RDX, R8, R9, the rest from the guest stack). Reserve thunk slots for every `vk*` name.
 - Replace `VK_KHR_win32_surface` / `vkCreateWin32SurfaceKHR` by the Android surface versions.

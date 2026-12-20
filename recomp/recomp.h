@@ -30,11 +30,14 @@ struct Recomp {
   std::vector<Module> mods;
   std::vector<Import> imports;
   std::vector<Hook> hooks;
+  std::map<std::string, uint32_t> exports;  // "module.dll!Name" -> rva
   std::vector<uint32_t> code;
   std::vector<std::pair<uint32_t, uint32_t>> map; // rva -> code byte offset
   std::vector<uint32_t> relocs, missRva;
   uint32_t enterOff = 0;
   uint64_t fp = 0;  // fingerprint of the loaded modules (see saveCache)
+  std::string cacheWhy;  // why loadCache said no
+  std::vector<std::string> dyn;  // names that the game may look up with GetProcAddress: each gets a thunk (set before load)
   Stats st;
   bool load(const std::vector<std::string>& paths, std::string& err);
   void translate();

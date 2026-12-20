@@ -57,16 +57,18 @@ EX void rc_report() {
 // recomp [--imports=list.txt] module1 [module2 ...]
 // Loads the modules as one image (like the Windows loader would), translates them and prints what is missing.
 int main(int c, char** v) {
-  std::string impFile, cacheFile;
+  std::string impFile, cacheFile, dynFile;
   std::vector<std::string> p;
   for (int i = 1; i < c; i++) {
     if (!strncmp(v[i], "--imports=", 10)) impFile = v[i] + 10;
     else if (!strncmp(v[i], "--cache=", 8)) cacheFile = v[i] + 8;
+    else if (!strncmp(v[i], "--dynamic=", 10)) dynFile = v[i] + 10;
     else p.push_back(v[i]);
   }
   if (p.empty()) { fprintf(stderr, "usage: recomp [--imports=list.txt] module.exe|dll [more modules...]\n"); return 1; }
   g = new Recomp;
   std::string e;
+  if (!dynFile.empty()) { FILE* f = fopen(dynFile.c_str(), "r"); char b[256]; while (f && fgets(b, sizeof b, f)) { std::string n = b; while (!n.empty() && (n.back() == '\n' || n.back() == '\r')) n.pop_back(); if (!n.empty() && n[0] != '#') g->dyn.push_back(n); } if (f) fclose(f); }
   if (!g->load(p, e)) { fprintf(stderr, "%s\n", e.c_str()); return 1; }
   bool hit = !cacheFile.empty() && g->loadCache(cacheFile);
   if (!hit) { g->translate(); if (!cacheFile.empty()) printf("cache %s\n", g->saveCache(cacheFile) ? "saved" : "NOT saved"); }

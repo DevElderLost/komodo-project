@@ -1,0 +1,507 @@
+// The Windows functions that the game and its libraries import. Filled in as the game asks for them (see tools/dev.sh).
+#include "rt.h"
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <ctime>
+#include <cstdio>
+#include <cstdlib>
+#include <map>
+#include <mutex>
+#include <pthread.h>
+#include <sched.h>
+#include <sys/mman.h>
+#include <thread>
+#include <unistd.h>
+
+static std::string lowerBase(const std::string& p) {
+  std::string b = p.substr(p.find_last_of("/\\") + 1);
+  for (auto& c : b) c = (char)tolower((unsigned char)c);
+  return b;
+}
+static std::string narrow(const u16* w) {  // UTF-16 to UTF-8 (BMP and surrogates)
+  std::string s;
+  if (!w) return s;
+  for (; *w; w++) {
+    u32 c = *w;
+    if (c >= 0xD800 && c < 0xDC00 && w[1] >= 0xDC00 && w[1] < 0xE000) { c = 0x10000 + ((c - 0xD800) << 10) + (w[1] - 0xDC00); w++; }
+    if (c < 0x80) s += (char)c;
+    else if (c < 0x800) { s += (char)(0xC0 | c >> 6); s += (char)(0x80 | (c & 63)); }
+    else if (c < 0x10000) { s += (char)(0xE0 | c >> 12); s += (char)(0x80 | ((c >> 6) & 63)); s += (char)(0x80 | (c & 63)); }
+    else { s += (char)(0xF0 | c >> 18); s += (char)(0x80 | ((c >> 12) & 63)); s += (char)(0x80 | ((c >> 6) & 63)); s += (char)(0x80 | (c & 63)); }
+  }
+  return s;
+}
+static std::vector<u16> widen(const char* s, size_t n) {
+  std::vector<u16> w;
+  for (size_t i = 0; i < n;) {
+    u32 c = (u8)s[i++];
+    int more = c >= 0xF0 ? 3 : c >= 0xE0 ? 2 : c >= 0xC0 ? 1 : 0;
+    if (more) c &= 0x3F >> more;
+    while (more-- && i < n) c = c << 6 | ((u8)s[i++] & 63);
+    if (c >= 0x10000) { c -= 0x10000; w.push_back((u16)(0xD800 + (c >> 10))); w.push_back((u16)(0xDC00 + (c & 1023))); }
+    else w.push_back((u16)c);
+  }
+  return w;
+}
+std::string hostPath(const char* win) {
+  std::string p = win;
+  for (auto& c : p) if (c == '\\') c = '/';
+  if (p.size() > 2 && p[1] == ':') {
+    std::string rest = p.substr(2);
+    std::string low = rest;
+    for (auto& c : low) c = (char)tolower((unsigned char)c);
+    if (low.rfind("/durango/", 0) == 0) return cfg.gameDir + rest.substr(8);
+    if (low.rfind("/users/", 0) == 0) return cfg.saveDir + rest;
+    return cfg.gameDir + rest;
+  }
+  if (!p.empty() && p[0] != '/') return cfg.gameDir + "/" + p;
+  return p;
+}
+u64 module_base(const std::string& name) {
+  std::string n = lowerBase(name);
+  if (n.size() < 5 || n.substr(n.size() - 4) != ".dll") if (n.find('.') == std::string::npos) n += ".dll";
+  for (auto& m : rt_recomp().mods) if (lowerBase(m.path) == n) return Recomp::BASE + m.rva;
+  static const char* sys[] = {"kernel32.dll", "kernelbase.dll", "ntdll.dll", "user32.dll", "advapi32.dll", "gdi32.dll", "ole32.dll", "winmm.dll", "ws2_32.dll", "msvcrt.dll", "shell32.dll", "version.dll", "oleaut32.dll", "setupapi.dll", "hid.dll", "imm32.dll", "psapi.dll", "shlwapi.dll", "opengl32.dll", "winhttp.dll", "iphlpapi.dll", "dnsapi.dll", "mfplat.dll", "mfreadwrite.dll", "api-ms-win-core-synch-l1-2-0.dll"};
+  for (size_t i = 0; i < sizeof sys / sizeof *sys; i++) if (n == sys[i]) return 0x7ff800000000ull + 0x10000 * i;  // fake base, only used as a cookie
+  return 0;
+}
+u64 module_export(u64 base, const char* name) {
+  for (auto& m : rt_recomp().mods) if (Recomp::BASE + m.rva == base) {
+    auto it = rt_recomp().exports.find(lowerBase(m.path) + "!" + name);
+    if (it != rt_recomp().exports.end()) return Recomp::BASE + it->second;
+  }
+  // system modules: a thunk that calls the runtime
+  static std::unordered_map<std::string, u32> dyn;
+  if (dyn.empty()) for (auto& i : rt_recomp().imports) if (i.dll == "dynamic") dyn[i.name] = i.thunkRva;
+  auto it = dyn.find(name);
+  return it == dyn.end() ? 0 : Recomp::BASE + it->second;
+}
+
+// ---- handles
+struct Obj {
+  int kind = 0;  // 1 event, 2 semaphore, 3 thread, 4 file
+  std::mutex m; std::condition_variable cv;
+  bool sig = false, manual = false;
+  long count = 0, maxCount = 0;
+  u32 exitCode = 0;
+  int fd = -1;
+};
+static std::mutex g_hm;
+static std::map<u64, Obj*> g_handles;
+static u64 g_nextHandle = 0x100;
+static u64 newHandle(Obj* o) { std::lock_guard<std::mutex> l(g_hm); u64 h = g_nextHandle; g_nextHandle += 4; g_handles[h] = o; return h; }
+static Obj* getObj(u64 h) { std::lock_guard<std::mutex> l(g_hm); auto it = g_handles.find(h); return it == g_handles.end() ? nullptr : it->second; }
+static u32 waitOne(Obj* o, u32 ms) {
+  std::unique_lock<std::mutex> l(o->m);
+  auto ready = [&] { return o->kind == 2 ? o->count > 0 : o->sig; };
+  if (!ready()) {
+    if (ms == 0) return 0x102;
+    if (ms == 0xFFFFFFFFu) o->cv.wait(l, ready);
+    else if (!o->cv.wait_for(l, std::chrono::milliseconds(ms), ready)) return 0x102;
+  }
+  if (o->kind == 2) o->count--; else if (o->kind == 1 && !o->manual) o->sig = false;
+  return 0;
+}
+
+// ---- critical sections and slim locks are keyed by their address
+static std::mutex g_lm;
+static std::map<u64, std::recursive_mutex*> g_locks;
+static std::recursive_mutex* lockOf(u64 p) { std::lock_guard<std::mutex> l(g_lm); auto& m = g_locks[p]; if (!m) m = new std::recursive_mutex; return m; }
+
+// ---- memory
+static std::mutex g_vm;
+static std::map<u64, size_t> g_virt;
+static int protOf(u32 p) {
+  switch (p & 0xff) {
+    case 0x01: return PROT_NONE;
+    case 0x02: return PROT_READ;
+    case 0x04: case 0x08: return PROT_READ | PROT_WRITE;
+    case 0x10: return PROT_READ | PROT_EXEC;
+    case 0x20: return PROT_READ | PROT_EXEC;
+    case 0x40: case 0x80: return PROT_READ | PROT_WRITE | PROT_EXEC;
+  }
+  return PROT_READ | PROT_WRITE;
+}
+static u64 vAlloc(u64 addr, size_t size, u32 type, u32 prot) {
+  size = (size + 4095) & ~size_t(4095);
+  std::lock_guard<std::mutex> l(g_vm);
+  if (addr) {  // commit inside something that was reserved, or place at a given address
+    for (auto& r : g_virt) if (addr >= r.first && addr + size <= r.first + r.second) {
+      if (type & 0x1000) mprotect((void*)addr, size, protOf(prot)); return addr;
+    }
+    void* p = mmap((void*)addr, size, protOf(type & 0x1000 ? prot : 1), MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | 0x100000, -1, 0);
+    if (p == MAP_FAILED) return 0;
+    g_virt[(u64)p] = size; return (u64)p;
+  }
+  size_t gran = 65536;
+  u8* p = (u8*)mmap(nullptr, size + gran, protOf(type & 0x1000 ? prot : 1), MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+  if (p == MAP_FAILED) return 0;
+  u8* a = (u8*)(((u64)p + gran - 1) & ~(u64)(gran - 1));
+  if (a > p) munmap(p, a - p);
+  if (a + size < p + size + gran) munmap(a + size, p + size + gran - (a + size));
+  g_virt[(u64)a] = size;
+  return (u64)a;
+}
+
+struct ThreadStart { u64 fn, arg; Obj* o; };
+static void* threadMain(void* p) {
+  ThreadStart* t = (ThreadStart*)p;
+  u32 code = (u32)guest_call(t->fn, {t->arg});
+  { std::lock_guard<std::mutex> l(t->o->m); t->o->exitCode = code; t->o->sig = true; }
+  t->o->cv.notify_all();
+  delete t;
+  return nullptr;
+}
+static std::atomic<u32> g_tlsNext{0}, g_flsNext{0};
+static thread_local u64 t_tls[1088], t_fls[4096];
+static std::map<u32, u64> g_flsCb;
+
+static u64 nowFiletime() {
+  timespec t; clock_gettime(CLOCK_REALTIME, &t);
+  return ((u64)t.tv_sec + 11644473600ull) * 10000000ull + t.tv_nsec / 100;
+}
+static u64 g_qpc0 = [] { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (u64)t.tv_sec * 1000000000ull + t.tv_nsec; }();
+static u64 monoNs() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (u64)t.tv_sec * 1000000000ull + t.tv_nsec; }
+
+static void reg_win2();
+void reg_win() {
+  reg_win2();
+  // ---- process, thread, errors
+  DEF("GetCurrentProcess", []() -> u64 { return ~0ull; });
+  DEF("GetCurrentProcessId", []() -> u32 { return (u32)getpid(); });
+  DEF("GetCurrentThread", []() -> u64 { return ~1ull; });
+  DEF("GetCurrentThreadId", []() -> u32 { return self()->id; });
+  DEF("GetLastError", []() -> u32 { return (u32)self()->err; });
+  DEF("SetLastError", [](u32 e) { self()->err = (int)e; });
+  DEF("ExitProcess", [](u32 c) { rt_exit((int)c); });
+  DEF("TerminateProcess", [](u64, u32 c) -> int { rt_exit((int)c); return 1; });
+  DEF("IsDebuggerPresent", []() -> int { return 0; });
+  DEF("DebugBreak", []() {});
+  DEF("SwitchToThread", []() -> int { sched_yield(); return 1; });
+  DEF("Sleep", [](u32 ms) { if (ms) usleep(ms * 1000u); else sched_yield(); });
+  DEF("IsProcessorFeaturePresent", [](u32 f) -> int { return f == 6 || f == 10 || f == 7 || f == 23; });  // SSE, SSE2, 3DNow(no), FP; nothing newer
+  DEF("GetSystemInfo", [](u8* s) {
+    memset(s, 0, 48);
+    *(u16*)s = 9; *(u32*)(s + 4) = 4096; *(u64*)(s + 8) = 0x10000; *(u64*)(s + 16) = 0x7FFFFFFEFFFFull;
+    *(u64*)(s + 24) = 0xff; *(u32*)(s + 32) = (u32)std::max(1, (int)sysconf(_SC_NPROCESSORS_ONLN)); *(u32*)(s + 36) = 8664; *(u32*)(s + 40) = 65536;
+  });
+  DEF("GetNativeSystemInfo", [](u8* s) { memset(s, 0, 48); *(u16*)s = 9; *(u32*)(s + 4) = 4096; *(u64*)(s + 8) = 0x10000; *(u64*)(s + 16) = 0x7FFFFFFEFFFFull; *(u64*)(s + 24) = 0xff; *(u32*)(s + 32) = (u32)std::max(1, (int)sysconf(_SC_NPROCESSORS_ONLN)); *(u32*)(s + 40) = 65536; });
+  DEF("GetTickCount", []() -> u32 { return (u32)((monoNs() - g_qpc0) / 1000000); });
+  DEF("GetTickCount64", []() -> u64 { return (monoNs() - g_qpc0) / 1000000; });
+  DEF("timeGetTime", []() -> u32 { return (u32)((monoNs() - g_qpc0) / 1000000); });
+  DEF("QueryPerformanceCounter", [](i64* p) -> int { *p = (i64)((monoNs() - g_qpc0) / 100); return 1; });
+  DEF("QueryPerformanceFrequency", [](i64* p) -> int { *p = 10000000; return 1; });
+  DEF("GetSystemTimeAsFileTime", [](u64* p) { *p = nowFiletime(); });
+  DEF("GetSystemTimePreciseAsFileTime", [](u64* p) { *p = nowFiletime(); });
+
+  // ---- modules
+  DEF("GetModuleHandleA", [](const char* n) -> u64 { return n ? module_base(n) : Recomp::BASE + rt_recomp().mods[0].rva; });
+  DEF("GetModuleHandleW", [](const u16* n) -> u64 { return n ? module_base(narrow(n)) : Recomp::BASE + rt_recomp().mods[0].rva; });
+  DEF("LoadLibraryA", [](const char* n) -> u64 { u64 b = module_base(n); if (!b) { rlog("LoadLibraryA(%s): not available", n); self()->err = 126; } return b; });
+  DEF("LoadLibraryW", [](const u16* n) -> u64 { std::string s = narrow(n); u64 b = module_base(s); if (!b) { rlog("LoadLibraryW(%s): not available", s.c_str()); self()->err = 126; } return b; });
+  DEF("FreeLibrary", [](u64) -> int { return 1; });
+  DEF("GetProcAddress", [](u64 h, const char* n) -> u64 {
+    if ((u64)n < 0x10000) return 0;
+    u64 a = module_export(h, n);
+    if (!a) rlog("GetProcAddress(%s): not found", n);
+    return a;
+  });
+  DEF("GetModuleFileNameA", [](u64 h, char* b, u32 n) -> u32 {
+    std::string s = "C:\\Durango\\" + lowerBase(rt_recomp().mods[0].path);
+    for (auto& m : rt_recomp().mods) if (Recomp::BASE + m.rva == h) s = "C:\\Durango\\" + m.path.substr(m.path.find_last_of("/\\") + 1);
+    strncpy(b, s.c_str(), n); return (u32)std::min<size_t>(s.size(), n);
+  });
+  DEF("GetModuleFileNameW", [](u64 h, u16* b, u32 n) -> u32 {
+    std::string s = "C:\\Durango\\" + rt_recomp().mods[0].path.substr(rt_recomp().mods[0].path.find_last_of("/\\") + 1);
+    for (auto& m : rt_recomp().mods) if (Recomp::BASE + m.rva == h) s = "C:\\Durango\\" + m.path.substr(m.path.find_last_of("/\\") + 1);
+    auto w = widen(s.c_str(), s.size()); u32 k = (u32)std::min<size_t>(w.size(), n ? n - 1 : 0);
+    memcpy(b, w.data(), k * 2); if (n) b[k] = 0; return k;
+  });
+
+  // ---- heap and virtual memory
+  DEF("GetProcessHeap", []() -> u64 { return 0x1000; });
+  DEF("HeapCreate", [](u32, u64, u64) -> u64 { return 0x1000; });
+  DEF("HeapDestroy", [](u64) -> int { return 1; });
+  DEF("HeapAlloc", [](u64, u32 f, u64 n) -> void* { void* p = galloc(n); if (p && (f & 8)) memset(p, 0, n); return p; });
+  DEF("HeapReAlloc", [](u64, u32 f, void* o, u64 n) -> void* {
+    void* p = galloc(n); if (!p) return nullptr;
+    size_t old = o ? gsize(o) : 0; if (o) memcpy(p, o, std::min<size_t>(old, n));
+    if ((f & 8) && n > old) memset((u8*)p + old, 0, n - old);
+    gfree(o); return p;
+  });
+  DEF("HeapFree", [](u64, u32, void* p) -> int { gfree(p); return 1; });
+  DEF("HeapSize", [](u64, u32, void* p) -> u64 { return p ? gsize(p) : ~0ull; });
+  DEF("HeapValidate", [](u64, u32, void*) -> int { return 1; });
+  DEF("HeapSetInformation", [](u64, u32, void*, u64) -> int { return 1; });
+  DEF("VirtualAlloc", [](u64 a, u64 n, u32 t, u32 p) -> u64 { u64 r = vAlloc(a, n, t, p); if (!r) self()->err = 8; return r; });
+  DEF("VirtualFree", [](u64 a, u64 n, u32 t) -> int {
+    std::lock_guard<std::mutex> l(g_vm);
+    if (t & 0x8000) { auto it = g_virt.find(a); if (it != g_virt.end()) { munmap((void*)a, it->second); g_virt.erase(it); } return 1; }
+    mmap((void*)a, (n + 4095) & ~4095ull, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0); return 1;
+  });
+  DEF("VirtualProtect", [](u64 a, u64 n, u32 p, u32* old) -> int {
+    if (old) *old = 4;
+    u64 s = a & ~4095ull, e = (a + n + 4095) & ~4095ull;
+    return mprotect((void*)s, e - s, protOf(p)) == 0;
+  });
+  DEF("VirtualQuery", [](u64 a, u8* mbi, u64 len) -> u64 {
+    memset(mbi, 0, 48);
+    *(u64*)mbi = a & ~4095ull; *(u64*)(mbi + 8) = a & ~4095ull; *(u32*)(mbi + 16) = 4; *(u64*)(mbi + 24) = 4096; *(u32*)(mbi + 32) = 0x1000; *(u32*)(mbi + 36) = 4; *(u32*)(mbi + 40) = 0x20000;
+    return 48;
+  });
+  DEF("FlushInstructionCache", [](u64, u64 a, u64 n) -> int { __builtin___clear_cache((char*)a, (char*)(a + n)); return 1; });
+
+  // ---- thread local storage
+  DEF("TlsAlloc", []() -> u32 { u32 i = g_tlsNext++; return i < 1088 ? i : 0xFFFFFFFFu; });
+  DEF("TlsFree", [](u32) -> int { return 1; });
+  DEF("TlsGetValue", [](u32 i) -> u64 { self()->err = 0; return i < 1088 ? t_tls[i] : 0; });
+  DEF("TlsSetValue", [](u32 i, u64 v) -> int { if (i >= 1088) return 0; t_tls[i] = v; return 1; });
+  DEF("FlsAlloc", [](u64 cb) -> u32 { u32 i = g_flsNext++; if (i >= 4096) return 0xFFFFFFFFu; g_flsCb[i] = cb; return i; });
+  DEF("FlsFree", [](u32) -> int { return 1; });
+  DEF("FlsGetValue", [](u32 i) -> u64 { self()->err = 0; return i < 4096 ? t_fls[i] : 0; });
+  DEF("FlsSetValue", [](u32 i, u64 v) -> int { if (i >= 4096) return 0; t_fls[i] = v; return 1; });
+
+  // ---- locks
+  DEF("InitializeCriticalSection", [](u64 p) { lockOf(p); });
+  DEF("InitializeCriticalSectionAndSpinCount", [](u64 p, u32) -> int { lockOf(p); return 1; });
+  DEF("InitializeCriticalSectionEx", [](u64 p, u32, u32) -> int { lockOf(p); return 1; });
+  DEF("EnterCriticalSection", [](u64 p) { lockOf(p)->lock(); });
+  DEF("TryEnterCriticalSection", [](u64 p) -> int { return lockOf(p)->try_lock(); });
+  DEF("LeaveCriticalSection", [](u64 p) { lockOf(p)->unlock(); });
+  DEF("DeleteCriticalSection", [](u64) {});
+  DEF("InitializeSRWLock", [](u64 p) { lockOf(p); });
+  DEF("AcquireSRWLockExclusive", [](u64 p) { lockOf(p)->lock(); });
+  DEF("ReleaseSRWLockExclusive", [](u64 p) { lockOf(p)->unlock(); });
+  DEF("AcquireSRWLockShared", [](u64 p) { lockOf(p)->lock(); });
+  DEF("ReleaseSRWLockShared", [](u64 p) { lockOf(p)->unlock(); });
+
+  // ---- events, semaphores, threads, waiting
+  auto mkEvent = [](u64, int manual, int initial, void*) -> u64 { Obj* o = new Obj; o->kind = 1; o->manual = manual; o->sig = initial; return newHandle(o); };
+  DEF("CreateEventA", +mkEvent);
+  DEF("CreateEventW", +mkEvent);
+  DEF("SetEvent", [](u64 h) -> int { Obj* o = getObj(h); if (!o) return 0; { std::lock_guard<std::mutex> l(o->m); o->sig = true; } o->cv.notify_all(); return 1; });
+  DEF("ResetEvent", [](u64 h) -> int { Obj* o = getObj(h); if (!o) return 0; std::lock_guard<std::mutex> l(o->m); o->sig = false; return 1; });
+  auto mkSem = [](u64, i64 init, i64 max, void*) -> u64 { Obj* o = new Obj; o->kind = 2; o->count = init; o->maxCount = max; return newHandle(o); };
+  DEF("CreateSemaphoreA", +mkSem);
+  DEF("CreateSemaphoreW", +mkSem);
+  DEF("ReleaseSemaphore", [](u64 h, i64 n, i64* prev) -> int { Obj* o = getObj(h); if (!o) return 0; { std::lock_guard<std::mutex> l(o->m); if (prev) *prev = o->count; o->count += n; } o->cv.notify_all(); return 1; });
+  DEF("WaitForSingleObject", [](u64 h, u32 ms) -> u32 { Obj* o = getObj(h); if (!o) { self()->err = 6; return 0xFFFFFFFFu; } return waitOne(o, ms); });
+  DEF("WaitForSingleObjectEx", [](u64 h, u32 ms, int) -> u32 { Obj* o = getObj(h); if (!o) { self()->err = 6; return 0xFFFFFFFFu; } return waitOne(o, ms); });
+  DEF("WaitForMultipleObjects", [](u32 n, u64* hs, int all, u32 ms) -> u32 {
+    auto t0 = std::chrono::steady_clock::now();
+    for (;;) {
+      u32 done = 0;
+      for (u32 i = 0; i < n; i++) { Obj* o = getObj(hs[i]); if (!o) return 0xFFFFFFFFu; std::lock_guard<std::mutex> l(o->m); bool r = o->kind == 2 ? o->count > 0 : o->sig; if (r) { done++; if (!all) { if (o->kind == 2) o->count--; else if (!o->manual) o->sig = false; return i; } } }
+      if (all && done == n) { for (u32 i = 0; i < n; i++) waitOne(getObj(hs[i]), 0); return 0; }
+      if (ms != 0xFFFFFFFFu && std::chrono::steady_clock::now() - t0 >= std::chrono::milliseconds(ms)) return 0x102;
+      usleep(500);
+    }
+  });
+  DEF("CloseHandle", [](u64 h) -> int { std::lock_guard<std::mutex> l(g_hm); return g_handles.count(h) ? 1 : 1; });
+  DEF("CreateThread", [](u64, u64, u64 fn, u64 arg, u32, u32* tid) -> u64 {
+    Obj* o = new Obj; o->kind = 3;
+    ThreadStart* t = new ThreadStart{fn, arg, o};
+    pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&at, 1 << 20);
+    pthread_t th;
+    if (pthread_create(&th, &at, threadMain, t)) { delete t; return 0; }
+    if (tid) *tid = 0;
+    return newHandle(o);
+  });
+  DEF("GetExitCodeThread", [](u64 h, u32* c) -> int { Obj* o = getObj(h); if (!o) return 0; *c = o->sig ? o->exitCode : 259; return 1; });
+  DEF("SetThreadPriority", [](u64, int) -> int { return 1; });
+  DEF("SetThreadAffinityMask", [](u64, u64) -> u64 { return 1; });
+  DEF("GetThreadPriority", [](u64) -> int { return 0; });
+}
+
+// ---- second batch: exceptions, environment, strings, files, more synchronisation
+static int fdOf(u64 h) { if (h == 0x10) return 0; if (h == 0x14) return 1; if (h == 0x18) return 2; Obj* o = getObj(h); return o && o->kind == 4 ? o->fd : -1; }
+static u64 openFile(const std::string& p, u32 access, u32 share, u32 disp) {
+  int fl = (access & 0x40000000) ? ((access & 0x80000000) ? O_RDWR : O_WRONLY) : O_RDONLY;
+  switch (disp) { case 1: fl |= O_CREAT | O_EXCL; break; case 2: fl |= O_CREAT | O_TRUNC; break; case 3: break; case 4: fl |= O_CREAT; break; case 5: fl |= O_TRUNC; break; }
+  std::string hp = hostPath(p.c_str());
+  if (fl & O_CREAT) { size_t k = hp.find_last_of('/'); if (k != std::string::npos) { std::string d = hp.substr(0, k); for (size_t i = 1; i < d.size(); i++) if (d[i] == '/') mkdir(d.substr(0, i).c_str(), 0755); mkdir(d.c_str(), 0755); } }
+  int fd = open(hp.c_str(), fl, 0644);
+  if (fd < 0) { self()->err = errno == ENOENT ? 2 : errno == EEXIST ? 80 : errno == EACCES ? 5 : 3; if (cfg.trace) rlog("open failed: %s", hp.c_str()); return ~0ull; }
+  Obj* o = new Obj; o->kind = 4; o->fd = fd;
+  return newHandle(o);
+}
+static u32 attrsOf(const std::string& p) { struct stat st; if (stat(hostPath(p.c_str()).c_str(), &st)) { self()->err = 2; return 0xFFFFFFFFu; } return S_ISDIR(st.st_mode) ? 0x10 : 0x80; }
+static u64 toFiletime(time_t t) { return ((u64)t + 11644473600ull) * 10000000ull; }
+static u32 copyOut(const std::string& s, char* b, u32 n) { if (!b || !n) return (u32)s.size() + 1; strncpy(b, s.c_str(), n); return s.size() < n ? (u32)s.size() : (u32)s.size() + 1; }
+static u32 copyOutW(const std::string& s, u16* b, u32 n) { auto w = widen(s.c_str(), s.size()); if (!b || n <= w.size()) return (u32)w.size() + 1; memcpy(b, w.data(), w.size() * 2); b[w.size()] = 0; return (u32)w.size(); }
+
+static void reg_win2() {
+  DEF("GetThreadTimes", [](u64, u64* c, u64* e, u64* k, u64* u) -> int { *c = nowFiletime(); *e = 0; *k = 0; *u = (monoNs() - g_qpc0) / 100; return 1; });
+  DEF("GetProcessTimes", [](u64, u64* c, u64* e, u64* k, u64* u) -> int { *c = nowFiletime(); *e = 0; *k = 0; *u = (monoNs() - g_qpc0) / 100; return 1; });
+  DEF("RtlPcToFileHeader", [](u64 pc, u64* base) -> u64 {
+    for (auto& m : rt_recomp().mods) { u64 b = Recomp::BASE + m.rva; if (pc >= b && pc < b + m.size) { if (base) *base = b; return b; } }
+    if (base) *base = 0; return 0;
+  });
+  DEF("TryAcquireSRWLockExclusive", [](u64 p) -> u8 { return lockOf(p)->try_lock(); });
+  DEF("TryAcquireSRWLockShared", [](u64 p) -> u8 { return lockOf(p)->try_lock(); });
+  // pointers are not obfuscated here
+  DEF("EncodePointer", [](u64 p) -> u64 { return p; });
+  DEF("DecodePointer", [](u64 p) -> u64 { return p; });
+  DEF("EncodeSystemPointer", [](u64 p) -> u64 { return p; });
+  DEF("DecodeSystemPointer", [](u64 p) -> u64 { return p; });
+  DEF("LCMapStringEx", [](const u16*, u32 f, const u16* s, int n, u16* d, int m, void*, void*, u64) -> int {
+    if (n < 0) { n = 0; while (s[n]) n++; n++; } if (!m) return n; if (n > m) return 0;
+    for (int i = 0; i < n; i++) { u16 c = s[i]; if ((f & 0x100) && c < 128) c = (u16)tolower(c); if ((f & 0x200) && c < 128) c = (u16)toupper(c); d[i] = c; } return n;
+  });
+  DEF("CompareStringEx", [](const u16*, u32 f, const u16* a, int n, const u16* b, int m, void*, void*, u64) -> int {
+    if (n < 0) { n = 0; while (a[n]) n++; } if (m < 0) { m = 0; while (b[m]) m++; }
+    for (int i = 0; i < std::min(n, m); i++) { u16 x = a[i], y = b[i]; if ((f & 1) && x < 128 && y < 128) { x = (u16)tolower(x); y = (u16)tolower(y); } if (x != y) return x < y ? 1 : 3; }
+    return n == m ? 2 : n < m ? 1 : 3;
+  });
+  DEF("GetModuleHandleExW", [](u32, const u16* n, u64* out) -> int { u64 b = 0; if (n) b = module_base(narrow(n)); else b = Recomp::BASE + rt_recomp().mods[0].rva; if (out) *out = b; return b != 0; });
+  DEF("GetModuleHandleExA", [](u32, const char* n, u64* out) -> int { u64 b = n ? module_base(n) : Recomp::BASE + rt_recomp().mods[0].rva; if (out) *out = b; return b != 0; });
+  DEF("SetThreadDescription", [](u64, const u16*) -> int { return 0; });
+  DEF("GetCurrentProcessorNumber", []() -> u32 { return 0; });
+  DEF("GetProcessAffinityMask", [](u64, u64* a, u64* b) -> int { *a = *b = 0xff; return 1; });
+  DEF("SetProcessWorkingSetSize", [](u64, u64, u64) -> int { return 1; });
+  DEF("FlushProcessWriteBuffers", []() {});
+  DEF("IsValidLocaleName", [](const u16*) -> int { return 1; });
+  DEF("GetLocaleInfoEx", [](const u16*, u32, u16* b, int n) -> int { if (n > 1 && b) { b[0] = '1'; b[1] = 0; } return 2; });
+  DEF("GetCurrentPackageId", [](u32*, u8*) -> int32_t { return 15700; });
+  DEF("WaitOnAddress", [](volatile void*, void*, u64, u32) -> int { usleep(200); return 1; });
+  DEF("WakeByAddressSingle", [](void*) {});
+  DEF("WakeByAddressAll", [](void*) {});
+  DEF("SetDefaultDllDirectories", [](u32) -> int { return 1; });
+  DEF("QueueUserWorkItem", [](u64 fn, u64 arg, u32) -> int { guest_call(fn, {arg}); return 1; });
+  // exceptions: the game installs handlers; faults are not turned into exceptions yet
+  DEF("AddVectoredExceptionHandler", [](u32, u64) -> u64 { return 0x2000; });
+  DEF("RemoveVectoredExceptionHandler", [](u64) -> u32 { return 1; });
+  DEF("SetUnhandledExceptionFilter", [](u64) -> u64 { return 0; });
+  DEF("UnhandledExceptionFilter", [](u64) -> i64 { return 1; });
+  DEF("RaiseException", [](u32 code, u32, u32, u64) { rlog("RaiseException %x", code); });
+  DEF("RtlCaptureContext", [](u8* c) { memset(c, 0, 1232); });
+  DEF("RtlLookupFunctionEntry", [](u64, u64*, u64) -> u64 { return 0; });
+  DEF("RtlVirtualUnwind", [](u32, u64, u64, u64, u64, u64, u64, u64) -> u64 { return 0; });
+  DEF("RtlUnwindEx", [](u64, u64, u64, u64, u64, u64) {});
+  DEF("RtlUnwind", [](u64, u64, u64, u64) {});
+  DEF("SetErrorMode", [](u32) -> u32 { return 0; });
+  DEF("SetThreadErrorMode", [](u32, u32*) -> int { return 1; });
+  DEF("OutputDebugStringA", [](const char* s) { if (cfg.trace) rlog("debug: %s", s); });
+  DEF("OutputDebugStringW", [](const u16* s) { if (cfg.trace) rlog("debug: %s", narrow(s).c_str()); });
+  DEF("DuplicateHandle", [](u64, u64 h, u64, u64* out, u32, int, u32) -> int { if (h == ~1ull || h == ~0ull) { Obj* o = new Obj; o->kind = 3; h = newHandle(o); } if (out) *out = h; return 1; });
+  // process and environment
+  static const char kCmd[] = "DurangoV2.exe";
+  DEF("GetCommandLineA", []() -> const char* { return gstr(kCmd); });
+  DEF("GetCommandLineW", []() -> const u16* { static u16* w; if (!w) { auto v = widen(kCmd, strlen(kCmd)); w = (u16*)galloc(v.size() * 2 + 2); memcpy(w, v.data(), v.size() * 2); w[v.size()] = 0; } return w; });
+  DEF("GetEnvironmentStringsW", []() -> u16* { static u16* w; if (!w) { w = (u16*)galloc(256); const char e[] = "COMPUTERNAME=KOMODO"; auto v = widen(e, strlen(e)); memcpy(w, v.data(), v.size() * 2); w[v.size()] = 0; w[v.size() + 1] = 0; } return w; });
+  DEF("FreeEnvironmentStringsW", [](u16*) -> int { return 1; });
+  DEF("GetEnvironmentStringsA", []() -> char* { static char* a; if (!a) { a = (char*)galloc(64); memset(a, 0, 64); strcpy(a, "COMPUTERNAME=KOMODO"); } return a; });
+  DEF("FreeEnvironmentStringsA", [](char*) -> int { return 1; });
+  DEF("GetEnvironmentVariableA", [](const char* n, char* b, u32 sz) -> u32 { const char* v = getenv(n); if (!v) { self()->err = 203; return 0; } return copyOut(v, b, sz); });
+  DEF("GetEnvironmentVariableW", [](const u16* n, u16* b, u32 sz) -> u32 { const char* v = getenv(narrow(n).c_str()); if (!v) { self()->err = 203; return 0; } return copyOutW(v, b, sz); });
+  DEF("SetEnvironmentVariableA", [](const char*, const char*) -> int { return 1; });
+  DEF("SetEnvironmentVariableW", [](const u16*, const u16*) -> int { return 1; });
+  DEF("ExpandEnvironmentStringsA", [](const char* s, char* b, u32 n) -> u32 { return copyOut(s, b, n) + 0; });
+  DEF("ExpandEnvironmentStringsW", [](const u16* s, u16* b, u32 n) -> u32 { return copyOutW(narrow(s), b, n) + 1; });
+  DEF("GetStartupInfoA", [](u32* p) { memset(p, 0, 104); p[0] = 104; });
+  DEF("GetStartupInfoW", [](u32* p) { memset(p, 0, 104); p[0] = 104; });
+  DEF("GetStdHandle", [](u32 n) -> u64 { return n == 0xFFFFFFF6u ? 0x10 : n == 0xFFFFFFF5u ? 0x14 : 0x18; });
+  DEF("SetStdHandle", [](u32, u64) -> int { return 1; });
+  DEF("GetFileType", [](u64 h) -> u32 { return h == 0x10 || h == 0x14 || h == 0x18 ? 2 : 1; });
+  DEF("SetHandleCount", [](u32 n) -> u32 { return n; });
+  DEF("GetACP", []() -> u32 { return 1252; });
+  DEF("GetOEMCP", []() -> u32 { return 437; });
+  DEF("IsValidCodePage", [](u32) -> int { return 1; });
+  DEF("GetCPInfo", [](u32, u32* i) -> int { i[0] = 1; i[1] = '?'; memset(i + 2, 0, 16); return 1; });
+  DEF("GetUserDefaultLCID", []() -> u32 { return 0x409; });
+  DEF("GetSystemDefaultLCID", []() -> u32 { return 0x409; });
+  DEF("GetUserDefaultLangID", []() -> u16 { return 0x409; });
+  DEF("GetSystemDefaultLangID", []() -> u16 { return 0x409; });
+  DEF("GetUserDefaultLocaleName", [](u16* b, int n) -> int { const char l[] = "en-US"; auto w = widen(l, 5); if (n < 6) return 0; memcpy(b, w.data(), 10); b[5] = 0; return 6; });
+  DEF("GetLocaleInfoA", [](u32, u32, char* b, int n) -> int { if (n > 1 && b) { b[0] = '1'; b[1] = 0; } return 2; });
+  DEF("GetLocaleInfoW", [](u32, u32, u16* b, int n) -> int { if (n > 1 && b) { b[0] = '1'; b[1] = 0; } return 2; });
+  DEF("GetVersion", []() -> u32 { return 0x0A000000 | 0x4A61; });
+  auto ver = [](u32* v) -> int { v[1] = 10; v[2] = 0; v[3] = 19045; v[4] = 2; return 1; };
+  DEF("GetVersionExA", +ver);
+  DEF("GetVersionExW", +ver);
+  DEF("GetWindowsDirectoryA", [](char* b, u32 n) -> u32 { return copyOut("C:\\Windows", b, n); });
+  DEF("GetWindowsDirectoryW", [](u16* b, u32 n) -> u32 { return copyOutW("C:\\Windows", b, n); });
+  DEF("GetSystemDirectoryA", [](char* b, u32 n) -> u32 { return copyOut("C:\\Windows\\System32", b, n); });
+  DEF("GetSystemDirectoryW", [](u16* b, u32 n) -> u32 { return copyOutW("C:\\Windows\\System32", b, n); });
+  DEF("GetTempPathA", [](u32 n, char* b) -> u32 { return copyOut("C:\\Users\\player\\AppData\\Local\\Temp\\", b, n); });
+  DEF("GetTempPathW", [](u32 n, u16* b) -> u32 { return copyOutW("C:\\Users\\player\\AppData\\Local\\Temp\\", b, n); });
+  DEF("GetCurrentDirectoryA", [](u32 n, char* b) -> u32 { return copyOut("C:\\Durango", b, n); });
+  DEF("GetCurrentDirectoryW", [](u32 n, u16* b) -> u32 { return copyOutW("C:\\Durango", b, n); });
+  DEF("SetCurrentDirectoryA", [](const char*) -> int { return 1; });
+  DEF("SetCurrentDirectoryW", [](const u16*) -> int { return 1; });
+  DEF("GetFullPathNameA", [](const char* p, u32 n, char* b, char** f) -> u32 { std::string s = p; if (f) *f = nullptr; return copyOut(s, b, n); });
+  DEF("GetFullPathNameW", [](const u16* p, u32 n, u16* b, u16** f) -> u32 { if (f) *f = nullptr; return copyOutW(narrow(p), b, n); });
+  DEF("GetComputerNameA", [](char* b, u32* n) -> int { strcpy(b, "KOMODO"); *n = 6; return 1; });
+  DEF("GetComputerNameW", [](u16* b, u32* n) -> int { auto w = widen("KOMODO", 6); memcpy(b, w.data(), 12); b[6] = 0; *n = 6; return 1; });
+  DEF("GetTimeZoneInformation", [](u8* t) -> u32 { memset(t, 0, 172); return 0; });
+  auto lt = [](u16* t) { time_t n = time(nullptr); struct tm x; gmtime_r(&n, &x); t[0] = x.tm_year + 1900; t[1] = x.tm_mon + 1; t[2] = x.tm_wday; t[3] = x.tm_mday; t[4] = x.tm_hour; t[5] = x.tm_min; t[6] = x.tm_sec; t[7] = 0; };
+  DEF("GetLocalTime", +lt);
+  DEF("GetSystemTime", +lt);
+  DEF("FileTimeToSystemTime", [](const u64* f, u16* t) -> int { time_t n = (time_t)(*f / 10000000ull - 11644473600ull); struct tm x; gmtime_r(&n, &x); t[0] = x.tm_year + 1900; t[1] = x.tm_mon + 1; t[2] = x.tm_wday; t[3] = x.tm_mday; t[4] = x.tm_hour; t[5] = x.tm_min; t[6] = x.tm_sec; t[7] = 0; return 1; });
+  DEF("FileTimeToLocalFileTime", [](const u64* f, u64* o) -> int { *o = *f; return 1; });
+  DEF("GlobalMemoryStatusEx", [](u64* m) -> int { m[0] = 64 | 0; ((u32*)m)[0] = 64; ((u32*)m)[1] = 50; m[1] = 4ull << 30; m[2] = 2ull << 30; m[3] = 8ull << 30; m[4] = 4ull << 30; m[5] = 1ull << 47; m[6] = 1ull << 46; m[7] = 0; return 1; });
+  // strings
+  DEF("lstrlenA", [](const char* s) -> int { return s ? (int)strlen(s) : 0; });
+  DEF("lstrlenW", [](const u16* s) -> int { int n = 0; while (s && s[n]) n++; return n; });
+  DEF("lstrcpyA", [](char* d, const char* s) -> char* { return strcpy(d, s); });
+  DEF("MultiByteToWideChar", [](u32, u32, const char* s, int n, u16* d, int m) -> int {
+    if (n < 0) n = (int)strlen(s) + 1;
+    auto w = widen(s, n); if (!m) return (int)w.size(); if ((int)w.size() > m) { self()->err = 122; return 0; }
+    memcpy(d, w.data(), w.size() * 2); return (int)w.size();
+  });
+  DEF("WideCharToMultiByte", [](u32, u32, const u16* w, int n, char* d, int m, const char*, int* used) -> int {
+    if (used) *used = 0;
+    std::string s; if (n < 0) { s = narrow(w); s += '\0'; } else { std::vector<u16> t(w, w + n); t.push_back(0); s = narrow(t.data()); if (n && w[n - 1] == 0) s += '\0'; }
+    if (!m) return (int)s.size(); if ((int)s.size() > m) { self()->err = 122; return 0; }
+    memcpy(d, s.data(), s.size()); return (int)s.size();
+  });
+  DEF("GetStringTypeW", [](u32, const u16* s, int n, u16* t) -> int { if (n < 0) { n = 0; while (s[n]) n++; } for (int i = 0; i < n; i++) { u16 c = s[i], r = 0; if (c < 128) { if (isupper(c)) r |= 1 | 0x100; if (islower(c)) r |= 2 | 0x100; if (isdigit(c)) r |= 4; if (isspace(c)) r |= 8; if (ispunct(c)) r |= 0x10; if (iscntrl(c)) r |= 0x20; if (isxdigit(c)) r |= 0x80; } else r |= 0x100; t[i] = r; } return 1; });
+  DEF("LCMapStringW", [](u32, u32 f, const u16* s, int n, u16* d, int m) -> int {
+    if (n < 0) { n = 0; while (s[n]) n++; n++; } if (!m) return n; if (n > m) return 0;
+    for (int i = 0; i < n; i++) { u16 c = s[i]; if ((f & 0x100) && c < 128) c = (u16)tolower(c); if ((f & 0x200) && c < 128) c = (u16)toupper(c); d[i] = c; } return n;
+  });
+  DEF("CompareStringW", [](u32, u32 f, const u16* a, int n, const u16* b, int m) -> int {
+    if (n < 0) { n = 0; while (a[n]) n++; } if (m < 0) { m = 0; while (b[m]) m++; }
+    for (int i = 0; i < std::min(n, m); i++) { u16 x = a[i], y = b[i]; if ((f & 1) && x < 128 && y < 128) { x = (u16)tolower(x); y = (u16)tolower(y); } if (x != y) return x < y ? 1 : 3; }
+    return n == m ? 2 : n < m ? 1 : 3;
+  });
+  // files
+  DEF("CreateFileA", [](const char* p, u32 a, u32 s, u64, u32 d, u32, u64) -> u64 { return openFile(p, a, s, d); });
+  DEF("CreateFileW", [](const u16* p, u32 a, u32 s, u64, u32 d, u32, u64) -> u64 { return openFile(narrow(p), a, s, d); });
+  DEF("ReadFile", [](u64 h, void* b, u32 n, u32* got, u64) -> int { int fd = fdOf(h); if (fd < 0) { self()->err = 6; return 0; } ssize_t r = read(fd, b, n); if (r < 0) { self()->err = 5; return 0; } if (got) *got = (u32)r; return 1; });
+  DEF("WriteFile", [](u64 h, const void* b, u32 n, u32* put, u64) -> int { int fd = fdOf(h); if (fd < 0) { self()->err = 6; return 0; } ssize_t r = write(fd, b, n); if (r < 0) { self()->err = 5; return 0; } if (put) *put = (u32)r; return 1; });
+  DEF("FlushFileBuffers", [](u64) -> int { return 1; });
+  DEF("SetFilePointerEx", [](u64 h, i64 off, i64* np, u32 how) -> int { int fd = fdOf(h); if (fd < 0) return 0; off_t r = lseek(fd, off, how == 0 ? SEEK_SET : how == 1 ? SEEK_CUR : SEEK_END); if (r < 0) return 0; if (np) *np = r; return 1; });
+  DEF("SetFilePointer", [](u64 h, int32_t lo, int32_t* hi, u32 how) -> u32 { int fd = fdOf(h); if (fd < 0) return 0xFFFFFFFFu; i64 off = lo; if (hi) off |= (i64)*hi << 32; off_t r = lseek(fd, off, how == 0 ? SEEK_SET : how == 1 ? SEEK_CUR : SEEK_END); if (hi) *hi = (int32_t)(r >> 32); return (u32)r; });
+  DEF("GetFileSizeEx", [](u64 h, i64* sz) -> int { struct stat st; int fd = fdOf(h); if (fd < 0 || fstat(fd, &st)) return 0; *sz = st.st_size; return 1; });
+  DEF("GetFileSize", [](u64 h, u32* hi) -> u32 { struct stat st; int fd = fdOf(h); if (fd < 0 || fstat(fd, &st)) return 0xFFFFFFFFu; if (hi) *hi = (u32)((u64)st.st_size >> 32); return (u32)st.st_size; });
+  DEF("SetEndOfFile", [](u64 h) -> int { int fd = fdOf(h); return fd >= 0 && ftruncate(fd, lseek(fd, 0, SEEK_CUR)) == 0; });
+  DEF("GetFileAttributesA", [](const char* p) -> u32 { return attrsOf(p); });
+  DEF("GetFileAttributesW", [](const u16* p) -> u32 { return attrsOf(narrow(p)); });
+  DEF("GetFileAttributesExW", [](const u16* p, u32, u8* d) -> int { struct stat st; if (stat(hostPath(narrow(p).c_str()).c_str(), &st)) { self()->err = 2; return 0; } memset(d, 0, 36); *(u32*)d = S_ISDIR(st.st_mode) ? 0x10 : 0x80; *(u64*)(d + 4) = toFiletime(st.st_ctime); *(u64*)(d + 12) = toFiletime(st.st_atime); *(u64*)(d + 20) = toFiletime(st.st_mtime); *(u32*)(d + 28) = (u32)((u64)st.st_size >> 32); *(u32*)(d + 32) = (u32)st.st_size; return 1; });
+  DEF("GetFileInformationByHandle", [](u64 h, u8* d) -> int { struct stat st; int fd = fdOf(h); if (fd < 0 || fstat(fd, &st)) return 0; memset(d, 0, 52); *(u32*)d = S_ISDIR(st.st_mode) ? 0x10 : 0x80; *(u64*)(d + 4) = toFiletime(st.st_ctime); *(u64*)(d + 12) = toFiletime(st.st_atime); *(u64*)(d + 20) = toFiletime(st.st_mtime); *(u32*)(d + 32) = (u32)((u64)st.st_size >> 32); *(u32*)(d + 36) = (u32)st.st_size; *(u32*)(d + 40) = 1; return 1; });
+  DEF("CreateDirectoryA", [](const char* p, u64) -> int { return mkdir(hostPath(p).c_str(), 0755) == 0 || errno == EEXIST ? (errno == EEXIST ? (self()->err = 183, 0) : 1) : (self()->err = 3, 0); });
+  DEF("CreateDirectoryW", [](const u16* p, u64) -> int { int r = mkdir(hostPath(narrow(p).c_str()).c_str(), 0755); if (r && errno == EEXIST) { self()->err = 183; return 0; } if (r) { self()->err = 3; return 0; } return 1; });
+  DEF("DeleteFileA", [](const char* p) -> int { return unlink(hostPath(p).c_str()) == 0; });
+  DEF("DeleteFileW", [](const u16* p) -> int { return unlink(hostPath(narrow(p).c_str()).c_str()) == 0; });
+  DEF("MoveFileExW", [](const u16* a, const u16* b, u32) -> int { return rename(hostPath(narrow(a).c_str()).c_str(), hostPath(narrow(b).c_str()).c_str()) == 0; });
+  DEF("FindClose", [](u64) -> int { return 1; });
+  // synchronisation, second part
+  DEF("InitializeConditionVariable", [](u64 p) { *(u64*)p = 0; });
+  DEF("WakeConditionVariable", [](u64) {});
+  DEF("WakeAllConditionVariable", [](u64) {});
+  DEF("SleepConditionVariableSRW", [](u64, u64 l, u32 ms, u32) -> int { lockOf(l)->unlock(); usleep(ms == 0xFFFFFFFFu ? 1000 : std::min(ms, 5u) * 1000); lockOf(l)->lock(); return 1; });
+  DEF("SleepConditionVariableCS", [](u64, u64 l, u32 ms) -> int { lockOf(l)->unlock(); usleep(ms == 0xFFFFFFFFu ? 1000 : std::min(ms, 5u) * 1000); lockOf(l)->lock(); return 1; });
+  DEF("InitOnceExecuteOnce", [](u64* once, u64 fn, u64 param, u64* ctx) -> int { if (*once) return 1; u64 r = guest_call(fn, {(u64)once, param, (u64)ctx}); if (r) *once = 1; return r != 0; });
+  DEF("InitOnceBeginInitialize", [](u64* once, u32, int* pending, u64*) -> int { *pending = *once ? 0 : 1; return 1; });
+  DEF("InitOnceComplete", [](u64* once, u32, u64) -> int { *once = 1; return 1; });
+  auto mkMutex = [](u64, int owned, void*) -> u64 { Obj* o = new Obj; o->kind = 1; o->manual = false; o->sig = !owned; return newHandle(o); };
+  DEF("CreateMutexA", +mkMutex);
+  DEF("CreateMutexW", +mkMutex);
+  DEF("ReleaseMutex", [](u64 h) -> int { Obj* o = getObj(h); if (!o) return 0; { std::lock_guard<std::mutex> l(o->m); o->sig = true; } o->cv.notify_one(); return 1; });
+}
