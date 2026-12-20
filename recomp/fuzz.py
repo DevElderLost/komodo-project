@@ -7,20 +7,20 @@ from unicorn.x86_const import *
 from unicorn.arm64_const import *
 from capstone import *
 from capstone.x86 import *
-L = C.CDLL(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'build', 'pc', 'Release', 'recompdll.dll'))
+L = C.CDLL(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'build', 'host', 'librecompdll.so'))
 L.rc_ptr.restype = C.c_void_p
 assert L.rc_load(sys.argv[1].encode(), sys.argv[2].encode())
 rounds = int(sys.argv[3]) if len(sys.argv) > 3 else 12
 nmap = L.rc_info(1)
 m = (C.c_uint32 * (nmap * 2)).from_address(L.rc_ptr(1))
-img = C.string_at(L.rc_ptr(2), 0x1100000)
+img = C.string_at(L.rc_ptr(2), 0x4000000)
 BASE, DATA, CODE, CTX = 0x140000000, 0x20000000, 0x10000000, 0x30000000
 DS = 0x10000
 md = Cs(CS_ARCH_X86, CS_MODE_64); md.detail = True
 forms = {}
 for i in range(nmap):
     r = m[2 * i]
-    if r >= 0x1f00000: continue
+    if r >= 0x3e00000: continue
     b = img[r:r + 15]
     x = next(md.disasm(b, BASE + r), None)
     if not x or x.group(CS_GRP_JUMP) or x.group(CS_GRP_CALL) or x.group(CS_GRP_RET) or x.mnemonic in ('int3', 'int', 'cpuid', 'xgetbv', 'ldmxcsr', 'stmxcsr', 'pushfq', 'popfq', 'cli', 'hlt', 'in', 'out', 'pause'): continue
@@ -34,7 +34,7 @@ GA = [UC_ARM64_REG_X0 + i for i in range(16)]
 VA = [UC_ARM64_REG_V0 + i for i in range(16)]
 X = Uc(UC_ARCH_X86, UC_MODE_64); A = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
 for u in (X, A):
-    u.mem_map(DATA, DS); u.mem_map(BASE, 0x1100000); u.mem_write(BASE, img)
+    u.mem_map(DATA, DS); u.mem_map(BASE, 0x4000000); u.mem_write(BASE, img)
     u.mem_map(CODE, 0x10000)
 A.mem_map(CTX, 0x1000)
 A.reg_write(UC_ARM64_REG_CPACR_EL1, 3 << 20)

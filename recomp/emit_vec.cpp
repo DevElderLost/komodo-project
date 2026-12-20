@@ -182,6 +182,28 @@ void Emit::vecinsn() {
     I(PSRAW): psh(1, 2); break; I(PSRAD): psh(2, 2); break;
     I(SHUFPS): shufps(); break;
     I(SHUFPD): { int d = vec(o[0]), s = vs(o[1], 4, 17), k = (int)o[2].imm.value.u; a.dupe(3, 16, d, k & 1); a.ins(3, 16, 1, s, k >> 1 & 1); a.vmov(d, 16); break; }
+    // SSSE3 pshufb: index byte with bit 7 set gives 0, else the low 4 bits pick a byte. ARM tbl gives 0 for out of range indexes, so keep bit 7 and bits 0-3.
+    I(PSHUFB): {
+      if (ZydisRegisterGetClass(o[0].reg.value) != ZYDIS_REGCLASS_XMM) { fail(); break; }  // MMX forms are not modelled
+      int d = vec(o[0]), s = vs(o[1], 4, 17);
+      a.w(0x4F04E5F0u);               // movi v16.16b, #0x8f
+      a.v3(0x4E201C00u, 16, 16, s);   // and v16.16b, v16.16b, mask
+      a.v3(0x4E000000u, d, d, 16);    // tbl d.16b, {d.16b}, v16.16b
+      break;
+    }
+    // psadbw: per 64-bit half, the sum of |a-b| over 8 bytes, zero extended.
+    I(PSADBW): {
+      if (ZydisRegisterGetClass(o[0].reg.value) != ZYDIS_REGCLASS_XMM) { fail(); break; }  // MMX forms are not modelled
+      int d = vec(o[0]), s = vs(o[1], 4, 17);
+      a.v3(0x6E207400u, 16, d, s);    // uabd v16.16b, d, s
+      a.v3(0x6E202800u, 16, 16);      // uaddlp v16.8h, v16.16b
+      a.v3(0x6E602800u, 16, 16);      // uaddlp v16.4s, v16.8h
+      a.v3(0x6EA02800u, d, 16);       // uaddlp d.2d, v16.4s
+      break;
+    }
+    // rcpps / rsqrtps: x86 gives ~12 bits, ARM's estimate ~8 bits. Not bit exact (it is not between Intel and AMD either).
+    I(RCPPS): { int s = vs(o[1], 4, 17); a.v3(0x4EA1D800u, vec(o[0]), s); break; }
+    I(RSQRTPS): { int s = vs(o[1], 4, 17); a.v3(0x6EA1D800u, vec(o[0]), s); break; }
     I(PSHUFD): { int s = vs(o[1], 4, 17); pshuf(vec(o[0]), s, (int)o[2].imm.value.u & 0xff); break; }
     I(PSHUFLW): I(PSHUFHW): {
       int s = vs(o[1], 4, 17), k = (int)o[2].imm.value.u, b = M == ZYDIS_MNEMONIC_PSHUFHW ? 4 : 0;
