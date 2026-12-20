@@ -51,8 +51,13 @@ public class MainActivity extends Activity {
 
     run = new Button(this);
     run.setText("Analisis");
-    run.setOnClickListener(v -> start(sp));
+    run.setOnClickListener(v -> start(sp, true));
     root.addView(run);
+
+    Button again = new Button(this);
+    again.setText("Analisis ulang (tanpa cache)");
+    again.setOnClickListener(v -> start(sp, false));
+    root.addView(again);
 
     out = new TextView(this);
     out.setTypeface(Typeface.MONOSPACE);
@@ -78,7 +83,7 @@ public class MainActivity extends Activity {
     }
   }
 
-  private void start(SharedPreferences sp) {
+  private void start(SharedPreferences sp, final boolean useCache) {
     if (!hasAccess()) { out.setText("Akses file belum diberikan. Tekan \"Beri akses semua file\" dulu."); return; }
     final String dir = path.getText().toString().trim();
     sp.edit().putString("dir", dir).apply();
@@ -87,7 +92,7 @@ public class MainActivity extends Activity {
     final String files = getExternalFilesDir(null) != null ? getExternalFilesDir(null).getAbsolutePath() : getFilesDir().getAbsolutePath();
     new Thread(() -> {
       String r;
-      try { r = Analyzer.run(dir, files); } catch (Throwable t) { r = "error: " + t; }
+      try { r = Analyzer.run(dir, files, useCache); } catch (Throwable t) { r = "error: " + t; }
       final String text = r;
       runOnUiThread(() -> { out.setText(text); run.setEnabled(true); });
     }).start();

@@ -2,6 +2,7 @@
 #include "../recomp/recomp.h"
 #include <android/log.h>
 #include <jni.h>
+#include <malloc.h>
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -26,7 +27,7 @@ static long rssKb(const char* key) {  // VmRSS / VmHWM from /proc/self/status
 // ffmpeg (avcodec, avformat, avfilter ...) is left out on purpose: it is 60 MB of code and should become MediaCodec.
 static const char* kWanted[] = {"DurangoV2.exe", "UnityPlayer.dll", "mono.dll", "d3d11.dll", "dxgi.dll", "AkSoundEngine.dll", "Dwarf.dll", "DwarfUnityPlugin.dll", "EasyMovieTexture.dll", "snappy.dll"};
 
-static std::string run(const std::string& dir, const std::string& outDir) {
+static std::string run(const std::string& dir, const std::string& outDir, bool useCache) {
   std::string rep;
   char b[512];
   auto line = [&](const char* f, auto... a) { snprintf(b, sizeof b, f, a...); rep += b; rep += '\n'; };
@@ -51,11 +52,21 @@ static std::string run(const std::string& dir, const std::string& outDir) {
   std::string err;
   if (!r->load(paths, err)) { line("\nload failed: %s", err.c_str()); delete r; return rep; }
   auto t1 = std::chrono::steady_clock::now();
-  r->translate();
+  std::string cachePath = outDir + "/translation.cache";
+  bool hit = useCache && !outDir.empty() && r->loadCache(cachePath);
+  if (!hit) {
+    r->translate();
+    if (!outDir.empty()) line("cache %s (%s)", r->saveCache(cachePath) ? "saved" : "NOT saved", cachePath.c_str());
+  }
   auto t2 = std::chrono::steady_clock::now();
+  long peak = rssKb("VmHWM"), now = rssKb("VmRSS");
+#ifdef M_PURGE
+  mallopt(M_PURGE, 0);  // give freed memory back, so the number below is what the translation really keeps
+#endif
+  long purged = rssKb("VmRSS");
   auto sec = [](auto a, auto b) { return std::chrono::duration<double>(b - a).count(); };
-  line("\nload %.1f s, translate %.1f s", sec(t0, t1), sec(t1, t2));
-  line("memory: %ld MB before, %ld MB peak, %ld MB now", before / 1024, rssKb("VmHWM") / 1024, rssKb("VmRSS") / 1024);
+  line("\nload %.1f s, %s %.1f s", sec(t0, t1), hit ? "cache read" : "translate", sec(t1, t2));
+  line("memory: %ld MB before, %ld MB peak, %ld MB after, %ld MB after purge", before / 1024, peak / 1024, now / 1024, purged / 1024);
   auto& s = r->st;
   line("instructions %zu, ARM64 code %zu MB", s.insns, r->code.size() * 4 / 1048576);
   line("jump tables %zu (%zu targets), flag conflicts %zu", s.tables, s.tableTargets, s.kindConflicts);
@@ -77,10 +88,10 @@ static std::string run(const std::string& dir, const std::string& outDir) {
   return rep;
 }
 
-extern "C" JNIEXPORT jstring JNICALL Java_com_elder_durango_Analyzer_run(JNIEnv* e, jclass, jstring dir, jstring out) {
+extern "C" JNIEXPORT jstring JNICALL Java_com_elder_durango_Analyzer_run(JNIEnv* e, jclass, jstring dir, jstring out, jboolean useCache) {
   const char* d = e->GetStringUTFChars(dir, nullptr);
   const char* o = e->GetStringUTFChars(out, nullptr);
-  std::string r = run(d, o);
+  std::string r = run(d, o, useCache);
   e->ReleaseStringUTFChars(dir, d);
   e->ReleaseStringUTFChars(out, o);
   __android_log_print(ANDROID_LOG_INFO, "durango", "%s", r.c_str());

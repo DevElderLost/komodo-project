@@ -26,3 +26,18 @@ rcpps 333, pshufb 252, adcx 260, mulx 240, adox 203 ...
 DXVK 2.4.1 gplasync arm64ec and Turnip 27.x (or the version before) both work.
 The arm64ec DLLs hold ARM64 code and cannot be translated; the x64 DLLs of the same DXVK version are needed.
 Official DXVK 2.4.1 x64 translates fine: d3d11 652,578 instructions (250 not translated), dxgi 445,197 (245), 744 imports for the whole set.
+
+## Run 2 (with pshufb, psadbw, rcpps, rsqrtps)
+load 0.5 s, translate 11.8 s, memory 112 MB before and **743 MB peak**, 6,056,969 instructions, 41 MB ARM64,
+untranslated **28,816 (0.48%)** (was 29,957). `pshufb`, `rcpps` and `rsqrtps` are gone from the list; `psadbw` fell from 369 to 193
+(the rest are MMX forms, refused on purpose). This confirms on the phone what the PC fuzz test showed.
+
+## Translation cache (added after run 2)
+`recomp --cache=file` and the app now store the result of the translation (code, address map, statistics; 91 MB for all modules)
+and read it back on the next start if the module bytes and the translator build are the same.
+PC test with all 10 modules: first run 3.6 s and 640 MB peak, second run **0.2 s and 160 MB peak**, identical result checksum.
+The app has a second button, "Analisis ulang (tanpa cache)", and the report prints memory after `mallopt(M_PURGE)` so the real working set is visible.
+
+## Bug found while doing this
+The generated indirect jump/call check shifted by 25 bits (image of at most 32 MB). With the image enlarged to 64 MB, every indirect call into a module above
+32 MB (DXVK sits there) would have gone to the trap. It now follows `SPAN` (shift 26, with a `static_assert`).

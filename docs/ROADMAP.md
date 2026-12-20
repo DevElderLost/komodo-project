@@ -8,10 +8,10 @@ Honest size: milestones 1 to 4 are a lot of work and milestone 4 (Mono JIT) can 
 - Needed from the first run: the report text (copy it from the app) so that the real memory and time on a phone are known.
 
 ## M1 - start UnityPlayer
-Done so far: `pshufb`, `psadbw` (fuzzed against Unicorn, 0 differences), `rcpps`/`rsqrtps` (ARM estimate, about 0.1% off, NaN sign differs).
+Done so far: translation cache (see `docs/device-report.md`), the indirect jump range bug for images above 32 MB, `pshufb`, `psadbw` (fuzzed against Unicorn, 0 differences), `rcpps`/`rsqrtps` (ARM estimate, about 0.1% off, NaN sign differs).
 MMX forms are refused on purpose (they go to the trap).
-Still open: `rep cmpsb/scasb`, x87, `pushfq/popfq`, `cmpxchg16b`, 905 indirect jumps without table, and the memory plan from `docs/device-report.md`
-(translation cache file, free temporaries, smaller address table; target well under 750 MB on a 4 GB phone).
+Still open: `rep cmpsb/scasb`, x87, `pushfq/popfq`, `cmpxchg16b`, 894 indirect jumps without table, and the run-time address table
+(now 4 bytes per image byte, about 180 MB touched; a bitmap with rank counts would need about 30 MB).
 - Take `runtime/rt_core.cpp`, `rt_crt.cpp`, `rt_win.cpp` from aziib's repo as the base (GPLv3) and cut out the Rune Factory parts.
 - Emitters: `rep cmpsb/scasb`, `pshufb`, `rcpps/rsqrtps`, `psadbw`, x87 subset, `pushfq/popfq`, `cmpxchg16b`. Check each with `recomp/fuzz.py` (Unicorn).
 - CPUID that reports SSE2 only (no SSE4/AVX/AES/SHA/BMI).

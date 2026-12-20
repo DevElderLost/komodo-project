@@ -34,9 +34,12 @@ struct Recomp {
   std::vector<std::pair<uint32_t, uint32_t>> map; // rva -> code byte offset
   std::vector<uint32_t> relocs, missRva;
   uint32_t enterOff = 0;
+  uint64_t fp = 0;  // fingerprint of the loaded modules (see saveCache)
   Stats st;
   bool load(const std::vector<std::string>& paths, std::string& err);
   void translate();
+  bool saveCache(const std::string& path);
+  bool loadCache(const std::string& path);
   // Test hook: translate one instruction standalone. kind in/out: 0 integer flags, 1 fp-compare flags.
   bool single(const uint8_t* b, int n, uint32_t rva, uint32_t liveOut, std::vector<uint32_t>& out, int& kind, int& len, uint32_t& writes);
 };

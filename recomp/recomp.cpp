@@ -35,6 +35,7 @@ bool Recomp::load(const std::vector<std::string>& paths, std::string& err) {
   std::map<std::string, u32> exports;
   std::map<std::string, int> impIdx;
   std::vector<std::vector<uint8_t>> files;
+  fp = 1469598103934665603ull;  // FNV-1a over every module: names the translation cache
   for (auto& p : paths) {
     FILE* f = fopen(p.c_str(), "rb");
     if (!f) { err = "cannot open " + p; return false; }
@@ -43,6 +44,8 @@ bool Recomp::load(const std::vector<std::string>& paths, std::string& err) {
     size_t got = fread(d.data(), 1, d.size(), f);
     fclose(f);
     if (got != d.size() || d.size() < 0x400 || d[0] != 'M' || d[1] != 'Z') { err = "not a PE file: " + p; return false; }
+    for (int i = 0; i < 8; i++) fp = (fp ^ ((d.size() >> (8 * i)) & 0xff)) * 1099511628211ull;
+    for (uint8_t c : d) fp = (fp ^ c) * 1099511628211ull;
     u32 pe = rdv<u32>(d, 0x3c);
     if (rdv<u32>(d, pe) != 0x4550 || rdv<u16>(d, pe + 4) != 0x8664) { err = "not an x64 PE: " + p; return false; }
     u32 opt = pe + 24, ns = rdv<u16>(d, pe + 6), so = opt + rdv<u16>(d, pe + 20);
@@ -317,7 +320,8 @@ void Recomp::translate() {
 
   auto indirect = [&](bool call) {  // guest target in x17
     A.addsub(1, 1, 0, S0, T1, IB);
-    A.lsr(1, T0, S0, 25);
+    static_assert(SPAN == 1u << 26, "the generated indirect jump check shifts by log2(SPAN)");
+    A.lsr(1, T0, S0, 26);
     size_t b1 = A.cbz(1, 1, T0);
     A.lsr_(2, 0, 1, T0, TB, S0, 1);
     size_t b2 = A.cbz(0, 0, T0), dn = 0;
@@ -416,4 +420,59 @@ void Recomp::translate() {
   for (size_t i = 0; i < n; i++) if (!bad[i] && !tblData[nd[i].rva]) map.push_back({nd[i].rva, off[i] * 4});
   for (size_t i = 0; i < imports.size(); i++) map.push_back({imports[i].thunkRva, u32(thunk[i] * 4)});
   code = std::move(A.c);
+}
+
+// ---- translation cache -------------------------------------------------------------------------------------------
+// The result of translate() depends only on the module bytes and on this build of the translator, so it can be stored
+// and loaded on the next start (11 s and 750 MB of temporary memory on a phone become a file read).
+static const char kBuild[] = "komodo-rc1 " __DATE__ " " __TIME__;
+bool Recomp::saveCache(const std::string& path) {
+  std::string tmp = path + ".tmp";
+  FILE* f = fopen(tmp.c_str(), "wb");
+  if (!f) return false;
+  auto w = [&](const void* p, size_t n) { return fwrite(p, 1, n, f) == n; };
+  auto w64 = [&](uint64_t v) { return w(&v, 8); };
+  bool ok = w("KRC1", 4) && w64(strlen(kBuild)) && w(kBuild, strlen(kBuild)) && w64(fp) && w64(enterOff) && w64(st.insns) && w64(st.unhandled) &&
+            w64(st.tables) && w64(st.tableTargets) && w64(st.kindConflicts) && w64(st.missing.size());
+  for (auto& m : st.missing) ok = ok && w64(m.first.size()) && w(m.first.data(), m.first.size()) && w64((uint64_t)m.second);
+  ok = ok && w64(missRva.size()) && w(missRva.data(), missRva.size() * 4) && w64(code.size()) && w(code.data(), code.size() * 4) &&
+       w64(map.size()) && w(map.data(), map.size() * 8) && w("END!", 4);
+  ok = (fclose(f) == 0) && ok;
+  if (!ok) { remove(tmp.c_str()); return false; }
+  return rename(tmp.c_str(), path.c_str()) == 0;
+}
+// Call after load() (which sets fp) and instead of translate(). False if the file is missing, old, or for other input.
+bool Recomp::loadCache(const std::string& path) {
+  FILE* f = fopen(path.c_str(), "rb");
+  if (!f) return false;
+  auto r = [&](void* p, size_t n) { return fread(p, 1, n, f) == n; };
+  uint64_t v = 0;
+  auto r64 = [&]() { if (!r(&v, 8)) v = ~0ull; return v; };
+  char mg[4];
+  bool ok = r(mg, 4) && !memcmp(mg, "KRC1", 4);
+  uint64_t bl = ok ? r64() : 0;
+  std::string b(ok && bl < 256 ? bl : 0, 0);
+  ok = ok && bl < 256 && r(b.data(), b.size()) && b == kBuild && r64() == fp;
+  Recomp t;  // fill a scratch copy first, so a bad file leaves this object untouched
+  if (ok) { t.enterOff = (uint32_t)r64(); t.st.insns = r64(); t.st.unhandled = r64(); t.st.tables = r64(); t.st.tableTargets = r64(); t.st.kindConflicts = r64(); }
+  uint64_t nm = ok ? r64() : 0;
+  for (uint64_t i = 0; ok && i < nm && i < 4096; i++) {
+    uint64_t l = r64();
+    std::string k(l < 256 ? l : 0, 0);
+    ok = l < 256 && r(k.data(), k.size());
+    int c = ok ? (int)r64() : 0;
+    t.st.missing[k] = c;
+  }
+  uint64_t n = ok ? r64() : 0;
+  ok = ok && n < (1u << 24); if (ok) { t.missRva.resize(n); ok = r(t.missRva.data(), n * 4); }
+  n = ok ? r64() : 0;
+  ok = ok && n < (1u << 28); if (ok) { t.code.resize(n); ok = r(t.code.data(), n * 4); }
+  n = ok ? r64() : 0;
+  ok = ok && n < (1u << 27); if (ok) { t.map.resize(n); ok = r(t.map.data(), n * 8); }
+  ok = ok && r(mg, 4) && !memcmp(mg, "END!", 4);
+  fclose(f);
+  if (!ok) return false;
+  // the thunks of the imports are part of map, but load() decides their rva: they must agree with this file
+  enterOff = t.enterOff; st = std::move(t.st); missRva = std::move(t.missRva); code = std::move(t.code); map = std::move(t.map);
+  return true;
 }
