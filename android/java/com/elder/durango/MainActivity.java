@@ -59,6 +59,17 @@ public class MainActivity extends Activity {
     again.setOnClickListener(v -> start(sp, false));
     root.addView(again);
 
+    Button play = new Button(this);
+    play.setText("Jalankan game (uji)");
+    play.setOnClickListener(v -> {
+      if (!hasAccess()) { out.setText("Akses file belum diberikan. Tekan \"Beri akses semua file\" dulu."); return; }
+      sp.edit().putString("dir", path.getText().toString().trim()).apply();
+      Intent i = new Intent(this, GameActivity.class);
+      i.putExtra("dir", path.getText().toString().trim());
+      startActivity(i);
+    });
+    root.addView(play);
+
     out = new TextView(this);
     out.setTypeface(Typeface.MONOSPACE);
     out.setTextSize(11);

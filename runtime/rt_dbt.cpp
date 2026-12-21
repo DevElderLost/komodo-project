@@ -15,6 +15,7 @@ static u8 *g_stubs, *g_dyn;
 static size_t g_dynUsed, g_dynCap;
 static u32 g_dispatchOff, g_hookOff;
 static u64 g_nBlocks, g_nRetranslated;
+ptrdiff_t g_dynDelta = 0;  // where the code is written, relative to where it runs (non zero when the phone refuses memory that is writable and executable)
 
 void dbt_init(u8* code, u8* dyn, size_t cap, const Recomp& r) {
   g_stubs = code; g_dyn = dyn; g_dynCap = cap; g_dynUsed = 0; g_dispatchOff = r.dispatchOff; g_hookOff = r.hookOff;
@@ -140,7 +141,8 @@ static Block build(u64 va) {
     if (off >= (1 << 25) || off < -(1 << 25)) fatal("run-time translation: stub out of range");
     A.c[f.at] |= (uint32_t)off & 0x3FFFFFF;
   }
-  memcpy(dst, A.c.data(), bytes);
+  memcpy(dst + g_dynDelta, A.c.data(), bytes);
+  __builtin___clear_cache((char*)(dst + g_dynDelta), (char*)(dst + g_dynDelta) + bytes);
   __builtin___clear_cache((char*)dst, (char*)dst + bytes);
   if (cfg.trace && va >= 0x1444e0000ull && g_nBlocks < 40) { std::string h; char t[4]; for (u64 q = va; q < pc; q++) { snprintf(t, sizeof t, "%02x", *(u8*)q); h += t; } rlog("new block %llx: %s", (unsigned long long)va, h.c_str()); }
   Block b; b.code = dst; b.bytes = bytes; b.va = va; b.src.assign((u8*)va, (u8*)pc);

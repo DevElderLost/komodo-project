@@ -10,13 +10,17 @@
 #endif
 Config cfg;
 static std::recursive_mutex g_logm;
+void (*rt_log_sink)(const char*) = nullptr;  // the host can keep a copy of the log (a file on the phone)
 void rlog(const char* f, ...) {
   std::lock_guard<std::recursive_mutex> l(g_logm);
   va_list a;
+  char b[2048];
+  va_start(a, f); vsnprintf(b, sizeof b, f, a); va_end(a);
 #ifdef __ANDROID__
-  va_start(a, f); __android_log_vprint(ANDROID_LOG_INFO, "komodo", f, a); va_end(a);
+  __android_log_print(ANDROID_LOG_INFO, "komodo", "%s", b);
 #endif
-  va_start(a, f); vfprintf(stderr, f, a); va_end(a); fputc('\n', stderr); fflush(stderr);
+  fputs(b, stderr); fputc('\n', stderr); fflush(stderr);
+  if (rt_log_sink) rt_log_sink(b);
 }
 static Recomp* R;
 static u32 g_noHooks[64];
@@ -223,7 +227,7 @@ bool rt_start(Recomp& r, std::string& err) {
   host_code_rwx(code + codeLen, dynLen);
   dbt_init(code, code + codeLen, dynLen, r);
   g_code = code;
-  reg_win(); reg_crt(); reg_shell(); reg_user();
+  reg_win(); reg_crt(); reg_shell(); reg_user(); reg_vulkan();
   g_count = new std::vector<std::atomic<u32>>(r.imports.size());
   int missing = 0;
   for (auto& m : r.imports) {

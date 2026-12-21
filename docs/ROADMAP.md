@@ -13,6 +13,10 @@ Honest size: milestones 1 to 4 are a lot of work and milestone 4 (Mono JIT) can 
 - CPUID that reports SSE2 only (no SSE4/AVX/AES/SHA/BMI).
 - Stubs for the imports in `docs/imports-m0.txt`, starting with kernel32 and the CRT. Run until `UnityMain` asks for a window.
 
+### M3 status
+Written, not yet run on a phone: `runtime/rt_vulkan.cpp` (forwarders for the 267 names, Win32 surface -> Android surface, extension names), `runtime/host_android.cpp` (game thread, log file, memfd double mapping when the phone refuses writable+executable memory), `GameActivity`.
+Known gap: C++ exceptions of DXVK (`RaiseException 0x20474343`) are not unwound; they only matter when Vulkan or a feature is missing.
+
 ### M1 status
 Reached: all modules start, Mono runs through the run-time translator, Unity creates its window class and a D3D11 device through DXVK. See `docs/DEV-LOOP.md`. Next: the game data folder, then window and graphics (M2, M3).
 

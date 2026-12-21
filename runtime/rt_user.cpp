@@ -16,7 +16,9 @@ static std::mutex g_wm;
 static std::map<u64, Wnd> g_wnds;
 static std::map<std::string, u64> g_classes;  // lower case name -> window procedure
 static u64 g_nextWnd = 0x10010;
-static const int kScreenW = 1280, kScreenH = 720;
+int g_screenW = 1280, g_screenH = 720;  // the host sets the size of the real screen
+#define kScreenW g_screenW
+#define kScreenH g_screenH
 
 static std::string lower(std::string s) { for (auto& c : s) c = (char)tolower((unsigned char)c); return s; }
 static u64 registerClass(const std::string& name, u64 proc) { std::lock_guard<std::mutex> l(g_wm); g_classes[lower(name)] = proc; return 0xC000 + g_classes.size(); }

@@ -1,0 +1,121 @@
+// The Android host: the game runs on its own thread inside the app. Log: logcat and <game folder>/run.log (the screen of GameActivity shows its end).
+#include "rt.h"
+#include "../native/modules.h"
+#include <android/log.h>
+#include <android/native_window.h>
+#include <android/native_window_jni.h>
+#include <dlfcn.h>
+#include <errno.h>
+#include <jni.h>
+#include <pthread.h>
+#include <signal.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <ucontext.h>
+#include <unistd.h>
+
+u64 g_hostcallAddr = (u64)rt_hostcall, g_trapAddr = (u64)rt_trap;
+extern void (*rt_log_sink)(const char*);
+extern int g_screenW, g_screenH;
+extern ptrdiff_t g_dynDelta;
+extern const char* const kDynamicNames[];
+u64 dbt_guest_of(u64 hostPc, u64* blockVa);
+
+static Recomp g_rec;
+static u8* g_codeAt; static size_t g_codeLen;
+static ANativeWindow* g_window;
+static void* g_vk;
+static FILE* g_logFile;
+
+static void sink(const char* s) { if (g_logFile) { fputs(s, g_logFile); fputc('\n', g_logFile); fflush(g_logFile); } }
+
+void* host_reserve(u64 a, size_t n) {
+  void* p = mmap((void*)a, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | 0x100000 /* MAP_FIXED_NOREPLACE */, -1, 0);
+  if (p == MAP_FAILED || (u64)p != a) fatal("cannot place memory at %llx (%zu bytes): %s", (unsigned long long)a, n, strerror(errno));
+  return p;
+}
+void host_code(u8* p, size_t n) {
+  if (mprotect(p, n, PROT_READ | PROT_EXEC)) fatal("cannot make the translated code executable: %s", strerror(errno));
+  __builtin___clear_cache((char*)p, (char*)p + n);
+  g_codeAt = p; g_codeLen = n;
+}
+// Code that is translated while the game runs. Some phones refuse memory that is writable and executable; then the same pages are mapped twice (memfd).
+void host_code_rwx(u8* p, size_t n) {
+  if (mprotect(p, n, PROT_READ | PROT_WRITE | PROT_EXEC) == 0) { g_dynDelta = 0; rlog("dynamic code area: writable and executable"); return; }
+  int fd = (int)syscall(__NR_memfd_create, "komodo-jit", 0);
+  if (fd < 0 || ftruncate(fd, (off_t)n)) fatal("no executable memory for run-time translation: %s", strerror(errno));
+  if (mmap(p, n, PROT_READ | PROT_EXEC, MAP_SHARED | MAP_FIXED, fd, 0) == MAP_FAILED) fatal("cannot map the code area: %s", strerror(errno));
+  void* rw = mmap(nullptr, n, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  if (rw == MAP_FAILED) fatal("cannot map the code area for writing: %s", strerror(errno));
+  g_dynDelta = (u8*)rw - p;
+  rlog("dynamic code area: two mappings of one memfd");
+}
+void host_run(Ctx* c, u64, const void* code, int) { ((void (*)(Ctx*, const void*))(c->codeBase + g_rec.enterOff))(c, code); }
+void rt_exit(int c) { rlog("the game ended with code %d", c); fflush(stderr); _exit(c); }
+
+void* host_vulkan_proc(const char* name, u64 instance) {
+  if (!g_vk) { g_vk = dlopen("libvulkan.so", RTLD_NOW); if (!g_vk) { rlog("libvulkan.so: %s", dlerror()); return nullptr; } }
+  typedef void* (*Gipa)(u64, const char*);
+  static Gipa gipa = (Gipa)dlsym(g_vk, "vkGetInstanceProcAddr");
+  if (!gipa) return nullptr;
+  void* f = gipa(instance, name);
+  return f ? f : dlsym(g_vk, name);
+}
+u64 host_native_window() { return (u64)g_window; }
+
+static u32 guestOf(u64 pc) {
+  if (!g_codeAt || pc < (u64)g_codeAt || pc >= (u64)g_codeAt + g_codeLen) return 0;
+  u32 off = (u32)(pc - (u64)g_codeAt), best = 0, va = 0;
+  for (auto& m : g_rec.map) if (m.second <= off && m.second >= best && m.first < Recomp::THUNKS) { best = m.second; va = m.first; }
+  return va;
+}
+static void onSignal(int s, siginfo_t* i, void* u) {
+  auto& m = ((ucontext_t*)u)->uc_mcontext;
+  u32 g = guestOf(m.pc);
+  u64 bv = 0;
+  if (!g && dbt_guest_of(m.pc, &bv)) rlog("crash in run-time translated code of the block at guest %llx", (unsigned long long)bv);
+  rlog("CRASH signal %d code %d address %p pc %llx guest code %x (called from %x)", s, i->si_code, i->si_addr, (unsigned long long)m.pc, g, guestOf(m.regs[30]));
+  _exit(139);
+}
+
+struct Start { std::string game, save, files; bool trace; };
+static void* gameMain(void* p) {
+  Start* st = (Start*)p;
+  // The log lives in the game folder: on Android 11 and later Android/data cannot be opened by file managers, the game folder can.
+  std::string logPath = st->game + "/run.log";
+  g_logFile = fopen(logPath.c_str(), "w");
+  if (!g_logFile) { logPath = st->files + "/run.log"; g_logFile = fopen(logPath.c_str(), "w"); }
+  rt_log_sink = sink;
+  struct sigaction sa = {};
+  sa.sa_sigaction = onSignal; sa.sa_flags = SA_SIGINFO | SA_NODEFER;
+  for (int s : {SIGSEGV, SIGBUS, SIGILL, SIGFPE}) sigaction(s, &sa, nullptr);
+  cfg.gameDir = st->game; cfg.saveDir = st->save; cfg.trace = st->trace;
+  rlog("Durango port (komodo), game folder %s, screen %dx%d, log file %s", st->game.c_str(), g_screenW, g_screenH, logPath.c_str());
+  std::string report;
+  auto mods = findGameModules(st->game, report);
+  rlog("%s", report.c_str());
+  if (mods.size() < 3) { rlog("modules are missing: DurangoV2.exe, UnityPlayer.dll and mono.dll are needed"); return nullptr; }
+  for (const char* const* n = kDynamicNames; *n; n++) g_rec.dyn.push_back(*n);
+  std::string err;
+  if (!g_rec.load(mods, err)) { rlog("load failed: %s", err.c_str()); return nullptr; }
+  std::string cache = st->files + "/game.cache";
+  if (g_rec.loadCache(cache)) rlog("translation: read from the cache");
+  else {
+    rlog("translation: no cache (%s), translating now (about 15 seconds)", g_rec.cacheWhy.c_str());
+    g_rec.translate();
+    rlog("translation: %s", g_rec.saveCache(cache) ? "cache saved" : "cache NOT saved");
+  }
+  if (!rt_start(g_rec, err)) rlog("start failed: %s", err.c_str());
+  return nullptr;
+}
+
+extern "C" JNIEXPORT void JNICALL Java_com_elder_durango_Runner_start(JNIEnv* e, jclass, jstring game, jstring save, jstring files, jobject surface, jboolean trace) {
+  auto s = [&](jstring j) { const char* c = e->GetStringUTFChars(j, nullptr); std::string r = c; e->ReleaseStringUTFChars(j, c); return r; };
+  Start* st = new Start{s(game), s(save), s(files), (bool)trace};
+  g_window = ANativeWindow_fromSurface(e, surface);
+  if (g_window) { g_screenW = ANativeWindow_getWidth(g_window); g_screenH = ANativeWindow_getHeight(g_window); }
+  pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, 64u << 20);
+  pthread_t th;
+  pthread_create(&th, &at, gameMain, st);
+  pthread_detach(th);
+}

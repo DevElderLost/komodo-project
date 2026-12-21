@@ -47,7 +47,7 @@ std::string hostPath(const char* win);
 
 typedef std::function<void(Ctx*)> Shim;
 std::unordered_map<std::string, Shim>& shims();
-void reg_win(); void reg_crt(); void reg_shell(); void reg_user();
+void reg_win(); void reg_crt(); void reg_shell(); void reg_user(); void reg_vulkan();
 void host_code_rwx(u8* p, size_t n);  // memory that is written and executed (translated at run time)
 void dbt_init(u8* code, u8* dyn, size_t cap, const Recomp& r);
 extern "C" void rt_dispatch(Ctx* c, u64 va);

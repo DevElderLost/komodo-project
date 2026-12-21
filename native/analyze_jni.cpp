@@ -82,8 +82,10 @@ static std::string run(const std::string& dir, const std::string& outDir, bool u
   line("\nimports to implement: %zu", r->imports.size());
   for (auto& d : per) line("  %-40s %d", d.first.c_str(), d.second);
   if (!outDir.empty()) {
-    FILE* f = fopen((outDir + "/imports.txt").c_str(), "w");
-    if (f) { for (auto& i : r->imports) fprintf(f, "%s!%s\n", i.dll.c_str(), i.name.c_str()); fclose(f); line("\nimport list: %s/imports.txt", outDir.c_str()); }
+    std::string p = dir + "/imports.txt";  // in the game folder, where a file manager can reach it
+    FILE* f = fopen(p.c_str(), "w");
+    if (!f) { p = outDir + "/imports.txt"; f = fopen(p.c_str(), "w"); }
+    if (f) { for (auto& i : r->imports) fprintf(f, "%s!%s\n", i.dll.c_str(), i.name.c_str()); fclose(f); line("\nimport list: %s", p.c_str()); }
   }
   delete r;
   return rep;

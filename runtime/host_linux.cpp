@@ -43,6 +43,9 @@ static void onSignal(int s, siginfo_t* i, void* u) {
   if (g_lastImport < g_rec.imports.size()) rlog("last import %s", g_rec.imports[g_lastImport].name.c_str());
   _exit(139);
 }
+// the development host has no Vulkan: DXVK gets VK_ERROR_INITIALIZATION_FAILED, which is enough to test the path up to the first call
+void* host_vulkan_proc(const char*, u64) { return nullptr; }
+u64 host_native_window() { return 0; }
 static std::string opt(int c, char** v, const char* k, const char* d = "") {
   std::string p = std::string(k) + "=";
   for (int i = 1; i < c; i++) if (!strncmp(v[i], p.c_str(), p.size())) return v[i] + p.size();

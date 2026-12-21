@@ -1,4 +1,4 @@
-# Komodo project (native Android, work in progress)
+# Durango port (native Android, work in progress)
 
 Experiment: run the PC client of **Durango: Wild Lands** on Android by translating its x86-64 code (UnityPlayer, Mono, plugins and DXVK) to ARM64,
 the way [aziib's Rune Factory 4 Special port](https://github.com/aziib/runefactory4special-androidport) does it. No Wine, Box64 or FEX.
@@ -19,7 +19,12 @@ Local build: `ANDROID_HOME=... bash android/build.sh` (JDK 11+, CMake, Ninja, ND
 ## Use the app
 1. Copy the PC game folder (the one with `DurangoV2.exe`) to the phone. For the Vulkan part, also put DXVK's `d3d11.dll` and `dxgi.dll` (x64, release 2.7.1) into that folder.
 2. Open the app, tap **Beri akses semua file**, then **Analisis**.
-3. Copy the report text and send it. `Android/data/com.elder.durango/files/imports.txt` has the import list.
+3. Copy the report text and send it. `imports.txt` in the game folder has the import list.
+
+## Run the game (test)
+The app has a button **Jalankan game (uji)**. It starts the translated game on a surface, with the Vulkan bridge to the phone's `libvulkan.so`.
+The log is written to `run.log` **in the game folder** (reachable from any file manager on Android 11 and later) and its end is shown on the screen; send a screenshot of it or the whole file.
+The first start translates for about 15 seconds and stores `game.cache`. Needs the game folder with `DurangoV2_Data` (data files, `Managed/`) and `d3d11.dll` and `dxgi.dll` of DXVK x64 next to the exe.
 
 ## Analyse on a PC or in Codespaces
 ```bash
