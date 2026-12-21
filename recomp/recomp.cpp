@@ -328,7 +328,14 @@ void Recomp::translate() {
   A.lsu(3, 0, 1, T0, CX, 0x1A8); A.w(BLR | T0 << 5); loadAll(); A.w(POPFP); A.addsubi(1, 0, 0, RSP, RSP, 8); A.w(RET);
   // hook stub: w17 = hostcall index; the hook may change guest registers; returns Ctx::skip in x17. x19 and x20 survive
   size_t hookStub = A.pos();
+  hookOff = u32(A.pos() * 4);
   A.w(PUSHFP); saveAll(); A.mov(0, 1, T1); A.mov(1, 0, CX); A.lsu(3, 0, 1, T0, CX, 0x1A8); A.w(BLR | T0 << 5); loadAll(); A.lsu(3, 0, 1, T1, CX, 0x1C0); A.w(POPFP); A.w(RET);
+  // dispatch stub: w17 = guest address that has no translation. The runtime translates it and returns the host address in Ctx::skip; continue there (jump, LR untouched)
+  size_t dispatchStub = A.pos();
+  dispatchOff = u32(A.pos() * 4);
+  A.w(PUSHFP); saveAll(); A.mov(1, 1, T1); A.mov(1, 0, CX); A.lsu(3, 0, 0, LR, CX, 0x1D0); A.lsu(3, 0, 1, T0, CX, 0x1C8); A.w(BLR | T0 << 5); loadAll();
+  A.lsu(3, 0, 1, T1, CX, 0x1C0); A.w(POPFP); A.w(BR | T1 << 5);
+  (void)dispatchStub;
   std::map<u32, const Hook*> hookAt;
   for (auto& h : hooks) hookAt[h.rva] = &h;
   // void enter(Ctx*, const void* code)
@@ -338,7 +345,7 @@ void Recomp::translate() {
   for (int i = 8; i < 16; i += 2) A.w(0x6DBF0000u | (i + 1) << 10 | 31 << 5 | i);
   A.mov(1, CX, 0); A.mov(1, T0, 1);
   A.stpx(IB, CB, CX, 0x190, 1); A.lsu(3, 0, 1, TB, CX, 0x1A0);
-  loadAll(); A.w(BLR | T0 << 5); saveAll();
+  loadAll(); A.w(0xA9BF7FFEu); A.w(BLR | T0 << 5); A.w(0xF84107FEu); saveAll();  // host frame {lr, 0}: the guest return address that guest_call pushes is 0
   for (int i = 14; i >= 8; i -= 2) A.w(0x6CC10000u | (i + 1) << 10 | 31 << 5 | i);
   for (int i = 27; i >= 19; i -= 2) A.w(0xA8C10000u | (i + 1) << 10 | 31 << 5 | i);
   A.w(POPFP); A.w(RET);
@@ -357,7 +364,7 @@ void Recomp::translate() {
     if (call) dn = A.b();
     A.here(b1); A.here(b2);
     size_t t = call ? A.bl() : A.b();
-    A.patch(t, trapStub);
+    A.patch(t, dispatchStub);
     if (call) A.here(dn);
   };
   auto cbranch = [&](int c, u32 t, u32 r) {
@@ -428,9 +435,9 @@ void Recomp::translate() {
         A.c.insert(A.c.end(), e.a.c.begin(), e.a.c.end());
       }
       if (!q.call) { if (q.target) fix.push_back({A.b(), q.target, outKind(i)}); else indirect(false); continue; }
-      A.w(0xA9BF0000u | RSP << 10 | 31u << 5 | LR);  // host frame: {lr, guest rsp}, used for unwinding
       if (q.next < (1 << 24)) { A.addsubi(1, 0, 0, S0, IB, q.next >> 12, 1); A.addsubi(1, 0, 0, S0, S0, q.next & 4095); }
       else { A.movi(1, S0, q.next); A.addsub(1, 0, 0, S0, IB, S0); }
+      A.w(0xA9BF0000u | S0 << 10 | 31u << 5 | LR);  // host frame {lr, guest return address}: translated run-time code checks its returns against it (rt_dbt.cpp)
       A.lsi(3, 0, 0, S0, RSP, -8, 3);
       if (q.target) fix.push_back({A.bl(), q.target}); else indirect(true);
       A.lsi(3, 0, 1, LR, 31, 16, 1);
@@ -469,7 +476,7 @@ bool Recomp::saveCache(const std::string& path) {
   if (!f) return false;
   auto w = [&](const void* p, size_t n) { return fwrite(p, 1, n, f) == n; };
   auto w64 = [&](uint64_t v) { return w(&v, 8); };
-  bool ok = w("KRC1", 4) && w64(strlen(kBuild)) && w(kBuild, strlen(kBuild)) && w64(fp) && w64(enterOff) && w64(st.insns) && w64(st.unhandled) &&
+  bool ok = w("KRC2", 4) && w64(strlen(kBuild)) && w(kBuild, strlen(kBuild)) && w64(fp) && w64(enterOff) && w64(dispatchOff) && w64(hookOff) && w64(st.insns) && w64(st.unhandled) &&
             w64(st.tables) && w64(st.tableTargets) && w64(st.kindConflicts) && w64(st.missing.size());
   for (auto& m : st.missing) ok = ok && w64(m.first.size()) && w(m.first.data(), m.first.size()) && w64((uint64_t)m.second);
   ok = ok && w64(missRva.size()) && w(missRva.data(), missRva.size() * 4) && w64(code.size()) && w(code.data(), code.size() * 4) &&
@@ -487,7 +494,7 @@ bool Recomp::loadCache(const std::string& path) {
   uint64_t v = 0;
   auto r64 = [&]() { if (!r(&v, 8)) v = ~0ull; return v; };
   char mg[4];
-  bool ok = r(mg, 4) && !memcmp(mg, "KRC1", 4);
+  bool ok = r(mg, 4) && !memcmp(mg, "KRC2", 4);
   if (!ok) cacheWhy = "not a cache file";
   uint64_t bl = ok ? r64() : 0;
   std::string b(ok && bl < 256 ? bl : 0, 0);
@@ -495,7 +502,7 @@ bool Recomp::loadCache(const std::string& path) {
   if (ok && b != kBuild) { cacheWhy = "written by another build of the app"; ok = false; }
   if (ok && r64() != fp) { cacheWhy = "game files are not the same as when it was written"; ok = false; }
   Recomp t;  // fill a scratch copy first, so a bad file leaves this object untouched
-  if (ok) { t.enterOff = (uint32_t)r64(); t.st.insns = r64(); t.st.unhandled = r64(); t.st.tables = r64(); t.st.tableTargets = r64(); t.st.kindConflicts = r64(); }
+  if (ok) { t.enterOff = (uint32_t)r64(); t.dispatchOff = (uint32_t)r64(); t.hookOff = (uint32_t)r64(); t.st.insns = r64(); t.st.unhandled = r64(); t.st.tables = r64(); t.st.tableTargets = r64(); t.st.kindConflicts = r64(); }
   uint64_t nm = ok ? r64() : 0;
   for (uint64_t i = 0; ok && i < nm && i < 4096; i++) {
     uint64_t l = r64();
@@ -514,6 +521,6 @@ bool Recomp::loadCache(const std::string& path) {
   fclose(f);
   if (!ok) { if (cacheWhy.empty()) cacheWhy = "file is cut short or damaged"; return false; }
   // the thunks of the imports are part of map, but load() decides their rva: they must agree with this file
-  enterOff = t.enterOff; st = std::move(t.st); missRva = std::move(t.missRva); code = std::move(t.code); map = std::move(t.map);
+  enterOff = t.enterOff; dispatchOff = t.dispatchOff; hookOff = t.hookOff; st = std::move(t.st); missRva = std::move(t.missRva); code = std::move(t.code); map = std::move(t.map);
   return true;
 }

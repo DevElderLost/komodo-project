@@ -24,9 +24,11 @@ void host_code(u8* p, size_t n) {
   __builtin___clear_cache((char*)p, (char*)p + n);
   g_codeAt = p; g_codeLen = n;
 }
+void host_code_rwx(u8* p, size_t n) { if (mprotect(p, n, PROT_READ | PROT_WRITE | PROT_EXEC)) fatal("cannot make memory executable: %s", strerror(errno)); }
 void host_run(Ctx* c, u64, const void* code, int) { ((void (*)(Ctx*, const void*))(c->codeBase + g_rec.enterOff))(c, code); }
 void rt_exit(int c) { rlog("exit %d", c); fflush(stderr); _exit(c); }
 
+u64 dbt_guest_of(u64 hostPc, u64* blockVa);
 static u32 guestOf(u64 pc) {
   if (!g_codeAt || pc < (u64)g_codeAt || pc >= (u64)g_codeAt + g_codeLen) return 0;
   u32 off = (u32)(pc - (u64)g_codeAt), best = 0, va = 0;
@@ -36,6 +38,7 @@ static u32 guestOf(u64 pc) {
 static void onSignal(int s, siginfo_t* i, void* u) {
   auto& m = ((ucontext_t*)u)->uc_mcontext;
   u32 g = guestOf(m.pc);
+  { u64 bv = 0; if (!g && dbt_guest_of(m.pc, &bv)) rlog("crash is in run-time translated code of the block at guest %llx (offset %llx in the block)", (unsigned long long)bv, (unsigned long long)(m.pc - 0)); }
   rlog("CRASH signal %d code %d address %p pc %llx guest code %x (called from %x)", s, i->si_code, i->si_addr, (unsigned long long)m.pc, g, guestOf(m.regs[30]));
   if (g_lastImport < g_rec.imports.size()) rlog("last import %s", g_rec.imports[g_lastImport].name.c_str());
   _exit(139);

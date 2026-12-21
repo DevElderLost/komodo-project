@@ -458,37 +458,60 @@ void Emit::atomic() {
   int src = -1;
   if (x->i.operand_count_visible > 1) src = rv(x->o[1], bits, S2);
   a.w(DMB);
-  size_t top = a.pos();
-  a.ldxr(sz, S0, S3);
+  // x86 allows locked operations on addresses that are not aligned (Mono patches code that way), exclusive loads on ARM do not:
+  // such an address takes a copy of the operation with plain loads and stores (not atomic towards other threads, but it does not crash).
+  size_t unaligned = 0;
+  if (bits > 8) { a.movi(0, T1, bits / 8 - 1); a.logic(1, 0, T0, S3, T1); unaligned = a.cbz(1, 1, T0); }
   if (m == ZYDIS_MNEMONIC_CMPXCHG) {
-    if (bits >= 32) a.addsub(sf, 1, 1, ZR, 0, S0);
-    else { a.lsl(0, S1, 0, 32 - bits); a.addsub(0, 1, 1, ZR, S1, S0, 0, 32 - bits); }
-    size_t ne = a.bc(NE);
-    a.stxr(sz, S1, src, S3);
-    a.patch(a.cbz(0, 1, S1), top);
-    size_t dn = a.b();
-    a.here(ne);
-    a.w(0xD5033F5Fu);  // clrex
-    if (bits >= 32) a.mov(sf, 0, S0); else a.bfi(1, 0, S0, 0, bits);
-    a.here(dn);
+    std::vector<size_t> toEnd;  // every way out meets at the end, behind the copy for unaligned addresses
+    for (int pass = 0; pass < (unaligned ? 2 : 1); pass++) {
+      bool plain = pass == 1;
+      if (plain) a.here(unaligned);
+      size_t top = a.pos();
+      if (plain) a.lsu(sz, 0, 1, S0, S3, 0); else a.ldxr(sz, S0, S3);
+      if (bits >= 32) a.addsub(sf, 1, 1, ZR, 0, S0);
+      else { a.lsl(0, S1, 0, 32 - bits); a.addsub(0, 1, 1, ZR, S1, S0, 0, 32 - bits); }
+      size_t ne = a.bc(NE);
+      if (plain) a.lsu(sz, 0, 0, src, S3, 0);
+      else { a.stxr(sz, S1, src, S3); a.patch(a.cbz(0, 1, S1), top); }
+      if (!plain || true) toEnd.push_back(a.b());
+      a.here(ne);
+      if (!plain) a.w(0xD5033F5Fu);  // clrex
+      if (bits >= 32) a.mov(sf, 0, S0); else a.bfi(1, 0, S0, 0, bits);
+      if (!plain && unaligned) toEnd.push_back(a.b());
+    }
+    for (size_t p : toEnd) a.here(p);
     a.w(DMB);
     outKind = KInt;
     return;
   }
-  int res = S1;
-  switch (m) {
-    I(XCHG): res = src; break;
-    I(XADD): I(ADD): a.addsub(sf, 0, 0, S1, S0, src); break;
-    I(SUB): a.addsub(sf, 1, 0, S1, S0, src); break;
-    I(AND): a.logic(sf, 0, S1, S0, src); break;
-    I(OR): a.logic(sf, 1, S1, S0, src); break;
-    I(XOR): a.logic(sf, 2, S1, S0, src); break;
-    I(INC): a.addsubi(sf, 0, 0, S1, S0, 1); break;
-    I(DEC): a.addsubi(sf, 1, 0, S1, S0, 1); break;
-    default: fail(); return;
-  }
+  auto compute = [&]() -> bool {
+    switch (m) {
+      I(XCHG): return true;
+      I(XADD): I(ADD): a.addsub(sf, 0, 0, S1, S0, src); return true;
+      I(SUB): a.addsub(sf, 1, 0, S1, S0, src); return true;
+      I(AND): a.logic(sf, 0, S1, S0, src); return true;
+      I(OR): a.logic(sf, 1, S1, S0, src); return true;
+      I(XOR): a.logic(sf, 2, S1, S0, src); return true;
+      I(INC): a.addsubi(sf, 0, 0, S1, S0, 1); return true;
+      I(DEC): a.addsubi(sf, 1, 0, S1, S0, 1); return true;
+      default: return false;
+    }
+  };
+  int res = m == ZYDIS_MNEMONIC_XCHG ? src : S1;
+  size_t top = a.pos();
+  a.ldxr(sz, S0, S3);
+  if (!compute()) { fail(); return; }
   a.stxr(sz, S4, res, S3);
   a.patch(a.cbz(0, 1, S4), top);
+  if (unaligned) {
+    size_t join = a.b();
+    a.here(unaligned);
+    a.lsu(sz, 0, 1, S0, S3, 0);
+    compute();
+    a.lsu(sz, 0, 0, res, S3, 0);
+    a.here(join);
+  }
   a.w(DMB);
   if (live && m != ZYDIS_MNEMONIC_XCHG) {
     outKind = KInt;
@@ -503,6 +526,31 @@ void Emit::atomic() {
   }
   if (m == ZYDIS_MNEMONIC_XCHG || m == ZYDIS_MNEMONIC_XADD) wr(x->o[1], bits, S0);
 }
+// repe/repne cmps and scas (direction flag clear): compare, step, count down; stop on the flag the prefix asks for.
+void Emit::strcmp_() {
+  auto m = x->i.mnemonic;
+  bool repe = (x->i.attributes & (ZYDIS_ATTRIB_HAS_REP | ZYDIS_ATTRIB_HAS_REPE)) != 0, repne = (x->i.attributes & ZYDIS_ATTRIB_HAS_REPNE) != 0;
+  bool rep = repe || repne, scas = false;
+  int sz = 0;
+  switch (m) {
+    I(CMPSB): sz = 0; break; I(CMPSW): sz = 1; break; I(CMPSD): sz = 2; break; I(CMPSQ): sz = 3; break;
+    I(SCASB): scas = true; sz = 0; break; I(SCASW): scas = true; sz = 1; break; I(SCASD): scas = true; sz = 2; break; I(SCASQ): scas = true; sz = 3; break;
+    default: fail(); return;
+  }
+  if (live & FP) { fail(); return; }  // no parity flag
+  size_t z = 0;
+  if (rep) z = a.cbz(1, 0, 1);  // rcx == 0: nothing happens, the flags stay
+  size_t top = a.pos();
+  a.lsi(sz, 0, 1, T0, 7, 1 << sz, 1);                 // t0 = [rdi]; rdi += size
+  int l = 0;                                          // left operand: al/ax/eax/rax for scas, [rsi] for cmps
+  if (!scas) { a.lsi(sz, 0, 1, T1, 6, 1 << sz, 1); l = T1; }
+  if (sz == 3) a.addsub(1, 1, 1, 31, l, T0);
+  else if (sz == 2) a.addsub(0, 1, 1, 31, l, T0);
+  else { int sh = sz == 0 ? 24 : 16; a.logic(0, 1, S0, 31, l, 0, sh); a.logic(0, 1, S1, 31, T0, 0, sh); a.addsub(0, 1, 1, 31, S0, S1); }  // flags of the narrow compare
+  if (rep) { a.addsubi(1, 1, 0, 1, 1, 1); size_t s = a.bc(repne ? EQ : NE); a.patch(a.cbz(1, 1, 1), top); a.here(s); a.here(z); }
+  outKind = KInt;
+}
+
 void Emit::strop() {  // direction flag is assumed clear (Windows ABI)
   auto m = x->i.mnemonic;
   bool rep = (x->i.attributes & (ZYDIS_ATTRIB_HAS_REP | ZYDIS_ATTRIB_HAS_REPE | ZYDIS_ATTRIB_HAS_REPNE)) != 0, mv = false;
@@ -535,6 +583,8 @@ bool Emit::go() {
   int b = o[0].size, sf = b == 64;
   if (x->i.attributes & ZYDIS_ATTRIB_HAS_LOCK) { if (M == ZYDIS_MNEMONIC_CMPXCHG16B) cmpxchg16b(); else atomic(); return ok; }
   switch (M) {
+    I(FNSTCW): if (!ismem(o[0])) { fail(); break; } a.movi(0, S1, 0x37F); str(1, S1, o[0]); break;  // x87 control word: always the default, rounding modes are not followed
+    I(FLDCW): I(FNCLEX): I(FNINIT): break;
     I(NOP): I(ENDBR64): I(PREFETCHT0): I(PREFETCHNTA): I(PREFETCHW): I(CLD): I(PAUSE): I(FWAIT): break;
     I(MFENCE): I(LFENCE): I(SFENCE): a.w(0xD5033BBF); break;
     I(MOV): {
@@ -666,6 +716,8 @@ bool Emit::go() {
     I(CMPXCHG): atomic(); break;
     I(CMPXCHG16B): cmpxchg16b(); break;
     I(STOSB): I(STOSW): I(STOSD): I(STOSQ): I(MOVSB): I(MOVSW): I(MOVSQ): strop(); break;
+    I(CMPSB): I(CMPSW): I(CMPSQ): I(SCASB): I(SCASW): I(SCASD): I(SCASQ): strcmp_(); break;
+    I(CMPSD): if (isv(o[0]) || isv(o[1])) vecinsn(); else strcmp_(); break;
     I(MOVSD): if (isv(o[0]) || isv(o[1])) vecinsn(); else strop(); break;
     I(CPUID): {  // reports baseline SSE2 only so that feature-checked paths stay simple
       a.mov(0, S0, 0);

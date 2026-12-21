@@ -14,13 +14,16 @@ Honest size: milestones 1 to 4 are a lot of work and milestone 4 (Mono JIT) can 
 - Stubs for the imports in `docs/imports-m0.txt`, starting with kernel32 and the CRT. Run until `UnityMain` asks for a window.
 
 ### M1 status
-Reached: all modules start and UnityPlayer prints its own log line. See `docs/DEV-LOOP.md`. Next: the game data folder, then window and graphics (M2, M3).
+Reached: all modules start, Mono runs through the run-time translator, Unity creates its window class and a D3D11 device through DXVK. See `docs/DEV-LOOP.md`. Next: the game data folder, then window and graphics (M2, M3).
 
 ## M2 - window, input, files
 - user32 window/message loop on SDL or `ANativeWindow`. Keyboard/mouse/gamepad from touch and HID.
 - Game data from the folder on storage (`Durango_Data`), saves in app storage.
 
 ## M3 - Vulkan through DXVK
+First thing to do: `LoadLibrary("vulkan-1.dll")` and `GetProcAddress("vkGetInstanceProcAddr")` (DXVK 2.4.1 asks for exactly these). The names that DXVK uses are in
+`runtime/vulkan_names.txt` (add them to `runtime/dynamic_imports.txt` so that each gets a thunk). One forwarder per name: the first arguments from RCX, RDX, R8, R9 and the stack,
+floating point arguments (`vkCmdSetLineWidth`, `vkCmdSetDepthBias`, `vkCmdSetDepthBounds`) from XMM registers, call the pointer from the phone's `libvulkan.so`.
 - Load DXVK's `d3d11.dll` and `dxgi.dll` as extra modules (they translate to ~99.97%).
 - `LoadLibrary("vulkan-1.dll")` returns a fake handle; `GetProcAddress("vk...")` and `vkGetInstanceProcAddr` return thunks that call the phone's `libvulkan.so`
   (one generic shim: first four arguments from RCX, RDX, R8, R9, the rest from the guest stack). Reserve thunk slots for every `vk*` name.

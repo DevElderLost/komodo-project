@@ -61,7 +61,6 @@ void reg_shell() {
   // ---- known folders: everything the game writes ends up under the save directory
   DEF("SHGetFolderPathW", [](u64, int, u64, u32, u16* d) -> int32_t { putW(d, "C:\\Users\\player\\AppData\\Roaming"); return 0; });
   DEF("SHGetKnownFolderPath", [](const u8*, u32, u64, u16** out) -> int32_t { *out = newW("C:\\Users\\player\\AppData\\Roaming"); return 0; });
-  DEF("CoTaskMemFree", [](void* p) { gfree(p); });
   // ---- interlocked singly linked list: a lock instead of cmpxchg16b is plenty here
   DEF("InitializeSListHead", [](u64* h) { h[0] = h[1] = 0; });
   DEF("InterlockedPushEntrySList", [](u64* h, u64* e) -> u64 { std::lock_guard<std::mutex> l(g_sl); u64 old = h[0]; e[0] = old; h[0] = (u64)e; h[1]++; return old; });

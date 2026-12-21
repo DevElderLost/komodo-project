@@ -12,10 +12,14 @@ Options for the runtime: `--trace` (log every call into the Windows layer), `--s
 
 The translation cache uses the fixed build id `dev` here, so delete `build/dev.cache` after every change of the translator.
 
-## Where it gets (December 2026)
-All ten modules start (`DllMain` of DXVK, Wwise, Mono, the plugins and UnityPlayer), then `DurangoV2.exe` runs `WinMain`, UnityPlayer parses the
-command line and prints `no boot config - using default values` itself. It then wants `app.info`, `boot.config` and the rest of `DurangoV2_Data`
-(`globalgamemanagers`, levels, `Managed/`), which are not in the sandbox. From here on the loop needs the game data folder.
+## Where it gets (20 December 2026, with the data files of `DurangoV2_Data`: `app.info`, `boot.config`, `globalgamemanagers*`, `Managed/`)
+All ten modules start, `WinMain` runs, and UnityPlayer
+- reads `app.info` and `boot.config`, creates `AppData\\NEXON Korea\\Durango_ Wild Lands` and its crash folder,
+- starts Mono (`Mono path[0] = ...\\Managed`), whose JIT output is translated while the game runs (`rt_dbt.cpp`) and runs the first managed methods,
+- reaches `RegisterClassExW` / `CreateWindowExW`, and creates a Direct3D 11 device through DXVK 2.4.1 (the log says `DXVK: v2.4.1`).
+
+It stops at `LoadLibraryA(vulkan-1.dll)`: the sandbox has no Vulkan driver, so this is where the loop on a PC ends. The next step is the Vulkan bridge (see ROADMAP, M3) and it can only be tested on a phone.
+Not in the sandbox either: `Mono/etc` (its config), `level0`, `resources.assets`, `Resources/unity default resources`.
 
 ## What was needed to get here
 - thunks for names that are looked up with `GetProcAddress` (`dyn`), fake module handles for the system DLLs,
@@ -23,3 +27,7 @@ command line and prints `no boot config - using default values` itself. It then 
 - `cpuid`, `pushfq`, `popfq` through the runtime (`rt_emu.cpp`; the CPU reports SSE2 only),
 - `cmpxchg16b` in the translator (tested against the x86 behaviour with Unicorn),
 - the indirect jump range check for images above 32 MB.
+- run-time translation of Mono's JIT code (`rt_dbt.cpp`): one block at a time, every exit goes through a dispatch stub, blocks are checked against their bytes on entry,
+  `ret` follows the host call frames {lr, guest return address} so that Mono's trampolines (they replace the return address) work,
+- `repe/repne cmps/scas`, `fnstcw`, atomic operations on addresses that are not aligned (plain copy), file mappings, `LoadLibrary` of managed assemblies,
+- user32 (windows, messages, displays), registry and COM stubs (`rt_user.cpp`).

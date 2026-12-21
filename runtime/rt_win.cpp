@@ -56,7 +56,7 @@ std::string hostPath(const char* win) {
     std::string low = rest;
     for (auto& c : low) c = (char)tolower((unsigned char)c);
     if (low.rfind("/durango/", 0) == 0) return cfg.gameDir + rest.substr(8);
-    if (low.rfind("/users/", 0) == 0) return cfg.saveDir + rest;
+    if (low == "/users" || low.rfind("/users/", 0) == 0) return cfg.saveDir + rest;
     return cfg.gameDir + rest;
   }
   if (!p.empty() && p[0] != '/') return cfg.gameDir + "/" + p;
@@ -138,12 +138,13 @@ static u64 vAlloc(u64 addr, size_t size, u32 type, u32 prot) {
     if (p == MAP_FAILED) return 0;
     g_virt[(u64)p] = size; return (u64)p;
   }
-  size_t gran = 65536;
-  u8* p = (u8*)mmap(nullptr, size + gran, protOf(type & 0x1000 ? prot : 1), MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+  static u64 next = 0x144000000ull;  // window 0x1_4400_0000 .. 0x1_C400_0000; addresses are not reused
+  size = (size + 65535) & ~size_t(65535);
+  if (next + size > 0x1C4000000ull) return 0;
+  void* p = mmap((void*)next, size, protOf(type & 0x1000 ? prot : 1), MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | 0x100000, -1, 0);
   if (p == MAP_FAILED) return 0;
-  u8* a = (u8*)(((u64)p + gran - 1) & ~(u64)(gran - 1));
-  if (a > p) munmap(p, a - p);
-  if (a + size < p + size + gran) munmap(a + size, p + size + gran - (a + size));
+  u8* a = (u8*)p;
+  next += size;
   g_virt[(u64)a] = size;
   return (u64)a;
 }
@@ -167,6 +168,37 @@ static u64 nowFiletime() {
 }
 static u64 g_qpc0 = [] { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (u64)t.tv_sec * 1000000000ull + t.tv_nsec; }();
 static u64 monoNs() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (u64)t.tv_sec * 1000000000ull + t.tv_nsec; }
+
+// LoadLibrary of a file that is not one of the translated modules: map it like the Windows loader does (headers and sections at their RVAs).
+// That is what Mono wants for the managed assemblies; the code of a native DLL is of course not translated.
+static std::map<std::string, u64> g_images;
+static u64 loadImage(const std::string& winPath) {
+  std::string hp = hostPath(winPath.c_str());
+  for (auto& c : hp) if (c == '\\') c = '/';
+  std::string key = hp; for (auto& c : key) c = (char)tolower((unsigned char)c);
+  { std::lock_guard<std::mutex> l(g_vm); auto it = g_images.find(key); if (it != g_images.end()) return it->second; }
+  FILE* f = fopen(hp.c_str(), "rb");
+  if (!f) { self()->err = 126; return 0; }
+  fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
+  std::vector<u8> d(n);
+  if (fread(d.data(), 1, n, f) != (size_t)n) { fclose(f); return 0; }
+  fclose(f);
+  auto rd32 = [&](size_t o) -> u32 { u32 v = 0; if (o + 4 <= d.size()) memcpy(&v, &d[o], 4); return v; };
+  if (d.size() < 0x200 || d[0] != 'M' || d[1] != 'Z') { self()->err = 193; return 0; }
+  u32 pe = rd32(0x3c); if (rd32(pe) != 0x4550) { self()->err = 193; return 0; }
+  u16 nsec = *(u16*)&d[pe + 6], optsz = *(u16*)&d[pe + 20];
+  u32 size = rd32(pe + 24 + 56), hdrs = rd32(pe + 24 + 60);
+  u64 base = vAlloc(0, size, 0x3000, 4);
+  if (!base) return 0;
+  memcpy((void*)base, d.data(), std::min<size_t>(hdrs, d.size()));
+  for (u16 i = 0; i < nsec; i++) {
+    size_t s = pe + 24 + optsz + 40 * (size_t)i;
+    u32 va = rd32(s + 12), raw = rd32(s + 20), rawSize = rd32(s + 16), vsz = rd32(s + 8);
+    if (raw + (size_t)std::min(rawSize, vsz ? vsz : rawSize) <= d.size() && va + rawSize <= size) memcpy((void*)(base + va), &d[raw], std::min(rawSize, vsz ? vsz : rawSize));
+  }
+  std::lock_guard<std::mutex> l(g_vm); g_images[key] = base;
+  return base;
+}
 
 static void reg_win2();
 void reg_win() {
@@ -202,8 +234,9 @@ void reg_win() {
   // ---- modules
   DEF("GetModuleHandleA", [](const char* n) -> u64 { return n ? module_base(n) : Recomp::BASE + rt_recomp().mods[0].rva; });
   DEF("GetModuleHandleW", [](const u16* n) -> u64 { return n ? module_base(narrow(n)) : Recomp::BASE + rt_recomp().mods[0].rva; });
-  DEF("LoadLibraryA", [](const char* n) -> u64 { u64 b = module_base(n); if (!b) { rlog("LoadLibraryA(%s): not available", n); self()->err = 126; } return b; });
-  DEF("LoadLibraryW", [](const u16* n) -> u64 { std::string s = narrow(n); u64 b = module_base(s); if (!b) { rlog("LoadLibraryW(%s): not available", s.c_str()); self()->err = 126; } return b; });
+  DEF("LoadLibraryA", [](const char* n) -> u64 { u64 b = module_base(n); if (!b && (strchr(n, '\\') || strchr(n, '/'))) b = loadImage(n); if (!b) { rlog("LoadLibraryA(%s): not available", n); self()->err = 126; } return b; });
+  DEF("LoadLibraryExW", [](const u16* n, u64, u32) -> u64 { std::string s = narrow(n); u64 b = module_base(s); if (!b && (s.find('\\') != std::string::npos || s.find('/') != std::string::npos)) b = loadImage(s); if (!b) { rlog("LoadLibraryExW(%s): not available", s.c_str()); self()->err = 126; } return b; });
+  DEF("LoadLibraryW", [](const u16* n) -> u64 { std::string s = narrow(n); u64 b = module_base(s); if (!b && (s.find('\\') != std::string::npos || s.find('/') != std::string::npos)) b = loadImage(s); if (!b) { rlog("LoadLibraryW(%s): not available", s.c_str()); self()->err = 126; } return b; });
   DEF("FreeLibrary", [](u64) -> int { return 1; });
   DEF("GetProcAddress", [](u64 h, const char* n) -> u64 {
     if ((u64)n < 0x10000) return 0;
@@ -238,7 +271,7 @@ void reg_win() {
   DEF("HeapSize", [](u64, u32, void* p) -> u64 { return p ? gsize(p) : ~0ull; });
   DEF("HeapValidate", [](u64, u32, void*) -> int { return 1; });
   DEF("HeapSetInformation", [](u64, u32, void*, u64) -> int { return 1; });
-  DEF("VirtualAlloc", [](u64 a, u64 n, u32 t, u32 p) -> u64 { u64 r = vAlloc(a, n, t, p); if (!r) self()->err = 8; return r; });
+  DEF("VirtualAlloc", [](u64 a, u64 n, u32 t, u32 p) -> u64 { u64 r = vAlloc(a, n, t, p); if (!r) self()->err = 8; if (cfg.trace && (!r || n >= (1u << 20))) rlog("  VirtualAlloc(addr %llx, size %llx, type %x, prot %x) -> %llx", (unsigned long long)a, (unsigned long long)n, t, p, (unsigned long long)r); return r; });
   DEF("VirtualFree", [](u64 a, u64 n, u32 t) -> int {
     std::lock_guard<std::mutex> l(g_vm);
     if (t & 0x8000) { auto it = g_virt.find(a); if (it != g_virt.end()) { munmap((void*)a, it->second); g_virt.erase(it); } return 1; }
@@ -330,12 +363,20 @@ static u64 openFile(const std::string& p, u32 access, u32 share, u32 disp) {
   Obj* o = new Obj; o->kind = 4; o->fd = fd;
   return newHandle(o);
 }
-static u32 attrsOf(const std::string& p) { struct stat st; if (stat(hostPath(p.c_str()).c_str(), &st)) { self()->err = 2; return 0xFFFFFFFFu; } return S_ISDIR(st.st_mode) ? 0x10 : 0x80; }
+static bool isRoot(const std::string& p) { return p.empty() || p == "\\" || p == "/" || (p.size() >= 2 && p.size() <= 3 && p[1] == ':' && (p.size() == 2 || p[2] == '\\' || p[2] == '/')); }
+static int mkdirs(const std::string& path) {
+  std::string d = path; int r = 0;
+  for (size_t i = 1; i <= d.size(); i++) if (i == d.size() || d[i] == '/') { std::string t = d.substr(0, i); r = mkdir(t.c_str(), 0755); }
+  return r;
+}
+static u32 attrsOf(const std::string& p) {
+  if (isRoot(p)) return 0x10; struct stat st; if (stat(hostPath(p.c_str()).c_str(), &st)) { self()->err = 2; return 0xFFFFFFFFu; } return S_ISDIR(st.st_mode) ? 0x10 : 0x80; }
 static u64 toFiletime(time_t t) { return ((u64)t + 11644473600ull) * 10000000ull; }
 static u32 copyOut(const std::string& s, char* b, u32 n) { if (!b || !n) return (u32)s.size() + 1; strncpy(b, s.c_str(), n); return s.size() < n ? (u32)s.size() : (u32)s.size() + 1; }
 static u32 copyOutW(const std::string& s, u16* b, u32 n) { auto w = widen(s.c_str(), s.size()); if (!b || n <= w.size()) return (u32)w.size() + 1; memcpy(b, w.data(), w.size() * 2); b[w.size()] = 0; return (u32)w.size(); }
 
 static void reg_win2() {
+  for (const char* d : {"/Users/player/AppData/Roaming", "/Users/player/AppData/Local/Temp", "/Users/player/AppData/LocalLow", "/Users/player/Documents"}) mkdirs(cfg.saveDir + d);
   DEF("GetThreadTimes", [](u64, u64* c, u64* e, u64* k, u64* u) -> int { *c = nowFiletime(); *e = 0; *k = 0; *u = (monoNs() - g_qpc0) / 100; return 1; });
   DEF("GetProcessTimes", [](u64, u64* c, u64* e, u64* k, u64* u) -> int { *c = nowFiletime(); *e = 0; *k = 0; *u = (monoNs() - g_qpc0) / 100; return 1; });
   DEF("RtlPcToFileHeader", [](u64 pc, u64* base) -> u64 {
@@ -373,6 +414,47 @@ static void reg_win2() {
   DEF("WakeByAddressAll", [](void*) {});
   DEF("SetDefaultDllDirectories", [](u32) -> int { return 1; });
   DEF("QueueUserWorkItem", [](u64 fn, u64 arg, u32) -> int { guest_call(fn, {arg}); return 1; });
+  DEF("RtlInstallFunctionTableCallback", [](u64, u64, u32, u64, u64, const u16*) -> u8 { return 1; });
+  DEF("RtlAddFunctionTable", [](u64, u32, u64) -> u8 { return 1; });
+  DEF("RtlDeleteFunctionTable", [](u64) -> u8 { return 1; });
+  DEF("GetConsoleMode", [](u64, u32*) -> int { return 0; });
+  DEF("SetConsoleMode", [](u64, u32) -> int { return 1; });
+  // file mappings: Mono reads its assemblies through them
+  auto mkMap = [](u64 hf, u64, u32, u32 hi, u32 lo, const void*) -> u64 {
+    Obj* o = new Obj; o->kind = 5; o->fd = hf == ~0ull ? -1 : fdOf(hf); o->count = (long)(((u64)hi << 32) | lo); return newHandle(o);
+  };
+  DEF("CreateFileMappingW", +mkMap);
+  DEF("CreateFileMappingA", +mkMap);
+  static auto mapView = [](u64 h, u32 access, u32 hi, u32 lo, u64 size, u64) -> u64 {
+    Obj* o = getObj(h); if (!o || o->kind != 5) { self()->err = 6; if (cfg.trace) rlog("  MapViewOfFile: bad handle %llx", (unsigned long long)h); return 0; }
+    u64 off = ((u64)hi << 32) | lo;
+    if (o->fd < 0) return vAlloc(0, size ? size : (u64)o->count, 0x3000, 4);
+    if (!size) { struct stat st; if (fstat(o->fd, &st)) return 0; size = st.st_size > (off_t)off ? st.st_size - off : 0; }
+    u64 a = vAlloc(0, size, 0x3000, 4);
+    if (!a) return 0;
+    int prot = PROT_READ | ((access & 2 || access & 1) ? PROT_WRITE : 0) | ((access & 0x20) ? PROT_EXEC : 0);
+    void* p = mmap((void*)a, (size + 4095) & ~4095ull, prot, MAP_PRIVATE | MAP_FIXED, o->fd, (off_t)off);
+    if (p == MAP_FAILED) { self()->err = 8; if (cfg.trace) rlog("  MapViewOfFile failed: %s (size %llu)", strerror(errno), (unsigned long long)size); return 0; }
+    if (cfg.trace) rlog("  MapViewOfFile -> %llx size %llu", (unsigned long long)a, (unsigned long long)size);
+    return a;
+  };
+  DEF("MapViewOfFile", [](u64 h, u32 acc, u32 hi, u32 lo, u64 n) -> u64 { return mapView(h, acc, hi, lo, n, 0); });
+  DEF("MapViewOfFileEx", mapView);
+  DEF("UnmapViewOfFile", [](u64 a) -> int { std::lock_guard<std::mutex> l(g_vm); auto it = g_virt.find(a); if (it == g_virt.end()) return 0; munmap((void*)a, it->second); g_virt.erase(it); return 1; });
+  auto fmtMsg = [](u32 flags, u64, u32 id, u32, u64 buf, u32 size, u64) -> u32 {
+    std::string s = id == 126 ? "The specified module could not be found." : id == 2 ? "The system cannot find the file specified." : "Error " + std::to_string(id) + ".";
+    auto v = widen(s.c_str(), s.size()); v.push_back(0);
+    if (flags & 0x100) { u16* p = (u16*)galloc(v.size() * 2); memcpy(p, v.data(), v.size() * 2); *(u16**)buf = p; return (u32)v.size() - 1; }
+    u32 k = std::min<u32>((u32)v.size(), size); if (k) { memcpy((void*)buf, v.data(), k * 2); ((u16*)buf)[k - 1] = 0; } return k ? k - 1 : 0;
+  };
+  DEF("FormatMessageW", +fmtMsg);
+  DEF("FormatMessageA", [](u32 flags, u64, u32 id, u32, u64 buf, u32 size, u64) -> u32 {
+    std::string s = id == 126 ? "The specified module could not be found." : "Error " + std::to_string(id) + ".";
+    if (flags & 0x100) { char* p = (char*)galloc(s.size() + 1); strcpy(p, s.c_str()); *(char**)buf = p; return (u32)s.size(); }
+    strncpy((char*)buf, s.c_str(), size); return (u32)std::min<size_t>(s.size(), size);
+  });
+  DEF("OpenProcessToken", [](u64, u32, u64* t) -> int { *t = 0x7777; return 1; });
+  DEF("FileTimeToDosDateTime", [](const u64*, u16* d, u16* t) -> int { *d = 0x5A21; *t = 0; return 1; });
   // exceptions: the game installs handlers; faults are not turned into exceptions yet
   DEF("AddVectoredExceptionHandler", [](u32, u64) -> u64 { return 0x2000; });
   DEF("RemoveVectoredExceptionHandler", [](u64) -> u32 { return 1; });
@@ -483,10 +565,10 @@ static void reg_win2() {
   DEF("SetEndOfFile", [](u64 h) -> int { int fd = fdOf(h); return fd >= 0 && ftruncate(fd, lseek(fd, 0, SEEK_CUR)) == 0; });
   DEF("GetFileAttributesA", [](const char* p) -> u32 { return attrsOf(p); });
   DEF("GetFileAttributesW", [](const u16* p) -> u32 { return attrsOf(narrow(p)); });
-  DEF("GetFileAttributesExW", [](const u16* p, u32, u8* d) -> int { struct stat st; if (stat(hostPath(narrow(p).c_str()).c_str(), &st)) { self()->err = 2; return 0; } memset(d, 0, 36); *(u32*)d = S_ISDIR(st.st_mode) ? 0x10 : 0x80; *(u64*)(d + 4) = toFiletime(st.st_ctime); *(u64*)(d + 12) = toFiletime(st.st_atime); *(u64*)(d + 20) = toFiletime(st.st_mtime); *(u32*)(d + 28) = (u32)((u64)st.st_size >> 32); *(u32*)(d + 32) = (u32)st.st_size; return 1; });
+  DEF("GetFileAttributesExW", [](const u16* p, u32, u8* d) -> int { struct stat st; if (isRoot(narrow(p))) { memset(d, 0, 36); *(u32*)d = 0x10; return 1; } if (stat(hostPath(narrow(p).c_str()).c_str(), &st)) { self()->err = 2; if (cfg.trace) rlog("  attrs missing: %s", narrow(p).c_str()); return 0; } if (cfg.trace) rlog("  attrs ok: %s", narrow(p).c_str()); memset(d, 0, 36); *(u32*)d = S_ISDIR(st.st_mode) ? 0x10 : 0x80; *(u64*)(d + 4) = toFiletime(st.st_ctime); *(u64*)(d + 12) = toFiletime(st.st_atime); *(u64*)(d + 20) = toFiletime(st.st_mtime); *(u32*)(d + 28) = (u32)((u64)st.st_size >> 32); *(u32*)(d + 32) = (u32)st.st_size; return 1; });
   DEF("GetFileInformationByHandle", [](u64 h, u8* d) -> int { struct stat st; int fd = fdOf(h); if (fd < 0 || fstat(fd, &st)) return 0; memset(d, 0, 52); *(u32*)d = S_ISDIR(st.st_mode) ? 0x10 : 0x80; *(u64*)(d + 4) = toFiletime(st.st_ctime); *(u64*)(d + 12) = toFiletime(st.st_atime); *(u64*)(d + 20) = toFiletime(st.st_mtime); *(u32*)(d + 32) = (u32)((u64)st.st_size >> 32); *(u32*)(d + 36) = (u32)st.st_size; *(u32*)(d + 40) = 1; return 1; });
-  DEF("CreateDirectoryA", [](const char* p, u64) -> int { return mkdir(hostPath(p).c_str(), 0755) == 0 || errno == EEXIST ? (errno == EEXIST ? (self()->err = 183, 0) : 1) : (self()->err = 3, 0); });
-  DEF("CreateDirectoryW", [](const u16* p, u64) -> int { int r = mkdir(hostPath(narrow(p).c_str()).c_str(), 0755); if (r && errno == EEXIST) { self()->err = 183; return 0; } if (r) { self()->err = 3; return 0; } return 1; });
+  DEF("CreateDirectoryA", [](const char* p, u64) -> int { std::string h = hostPath(p); struct stat st; if (stat(h.c_str(), &st) == 0) { self()->err = 183; return 0; } if (mkdirs(h) && errno != EEXIST) { self()->err = 3; return 0; } return 1; });
+  DEF("CreateDirectoryW", [](const u16* p, u64) -> int { std::string h = hostPath(narrow(p).c_str()); struct stat st; if (stat(h.c_str(), &st) == 0) { self()->err = 183; return 0; } if (mkdirs(h) && errno != EEXIST) { self()->err = 3; return 0; } return 1; });
   DEF("DeleteFileA", [](const char* p) -> int { return unlink(hostPath(p).c_str()) == 0; });
   DEF("DeleteFileW", [](const u16* p) -> int { return unlink(hostPath(narrow(p).c_str()).c_str()) == 0; });
   DEF("MoveFileExW", [](const u16* a, const u16* b, u32) -> int { return rename(hostPath(narrow(a).c_str()).c_str(), hostPath(narrow(b).c_str()).c_str()) == 0; });

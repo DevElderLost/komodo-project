@@ -123,7 +123,7 @@ Thread* self() {
   Ctx* c = t->ctx;
   c->teb = (u64)t->teb;
   c->imageBase = Recomp::BASE; c->codeBase = (u64)g_code; c->table = (u64)g_table;
-  c->hostcall = g_hostcallAddr; c->trap = g_trapAddr; c->hookOn = (u64)g_noHooks; c->skip = 0;
+  c->hostcall = g_hostcallAddr; c->trap = g_trapAddr; c->dispatch = (u64)rt_dispatch; c->hookOn = (u64)g_noHooks; c->skip = 0;
   c->gpr[4] = (u64)t->stack + SS - 0x100;
   static std::atomic<bool> first{true};
   tlsCallbacks(first.exchange(false) ? 1 : 2);
@@ -200,6 +200,8 @@ extern "C" void rt_hostcall(Ctx* c, u32 i) {
   (*g_shim[i])(c);
   w.imp = i;
 }
+// host address of statically translated code (including the import thunks) for a guest address, or 0
+u64 rt_static_target(u64 va) { u64 o = va - Recomp::BASE; return o < Recomp::SPAN && g_table && g_table[o] ? (u64)g_code + g_table[o] : 0; }
 extern "C" void rt_trap(Ctx* c, u64 va) {
   u64 o = rva(va);
   if (o < Recomp::THUNKS) { u8* p = (u8*)va; fatal("translated code stopped at %llx (bytes %02x %02x %02x %02x)", (unsigned long long)o, p[0], p[1], p[2], p[3]); }
@@ -214,11 +216,14 @@ bool rt_start(Recomp& r, std::string& err) {
   g_table = (u32*)galloc((size_t)Recomp::SPAN * 4, 4096);
   for (auto& m : r.map) g_table[m.first] = m.second;
   size_t codeLen = (r.code.size() * 4 + 65535) & ~size_t(65535);  // whole pages: the Android host makes them read and execute only
-  u8* code = (u8*)galloc(codeLen, 65536);
+  const size_t dynLen = 96u << 20;  // room for code that is translated while the game runs, right behind the other code (branches reach 128 MB)
+  u8* code = (u8*)galloc(codeLen + dynLen, 65536);
   memcpy(code, r.code.data(), r.code.size() * 4);
   host_code(code, codeLen);
+  host_code_rwx(code + codeLen, dynLen);
+  dbt_init(code, code + codeLen, dynLen, r);
   g_code = code;
-  reg_win(); reg_crt(); reg_shell();
+  reg_win(); reg_crt(); reg_shell(); reg_user();
   g_count = new std::vector<std::atomic<u32>>(r.imports.size());
   int missing = 0;
   for (auto& m : r.imports) {

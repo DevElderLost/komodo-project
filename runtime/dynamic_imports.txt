@@ -2,6 +2,7 @@
 AcquireSRWLockExclusive
 AppPolicyGetProcessTerminationMethod
 AppPolicyGetWindowingModel
+AreFileApisANSI
 CloseThreadpoolTimer
 CloseThreadpoolWait
 CloseThreadpoolWork
@@ -16,6 +17,8 @@ CreateThreadpoolWork
 DecodePointer
 EncodePointer
 EnumSystemLocalesEx
+EventRegister
+EventSetInformation
 FlsAlloc
 FlsFree
 FlsGetValue
