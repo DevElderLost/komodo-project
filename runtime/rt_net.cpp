@@ -134,6 +134,33 @@ void reg_net() {
     memset(he, 0, 64); *(u64*)he = (u64)name; *(u64*)(he + 8) = (u64)aliases; *(u16*)(he + 16) = 2; *(u16*)(he + 18) = 4; *(u64*)(he + 24) = (u64)list;
     c->gpr[0] = (u64)he;
   });
+  // ADDRINFOA: int flags, family, socktype, protocol; size_t addrlen; char* canonname; sockaddr* addr; next.
+  // (Linux has addr before canonname.) Each entry is one guest block with its address and name behind it.
+  raw("getaddrinfo", [](Ctx* c) {
+    const char* node = getArg<const char*>(c, 0); const char* service = getArg<const char*>(c, 1);
+    const int* want = getArg<const int*>(c, 2); u8** out = getArg<u8**>(c, 3);
+    addrinfo hints = {}, *res = nullptr;
+    if (want) { hints.ai_flags = want[0] & 7; hints.ai_family = afOf(want[1]); hints.ai_socktype = want[2]; hints.ai_protocol = want[3]; }
+    *out = nullptr;
+    int e = getaddrinfo(node, service, &hints, &res);
+    if (e) { t_err = e == EAI_NONAME ? 11001 : e == EAI_AGAIN ? 11002 : 11003; rlog("getaddrinfo(%s): %s", node ? node : "", gai_strerror(e)); c->gpr[0] = (u32)t_err; return; }
+    u8** link = out;
+    for (addrinfo* a = res; a; a = a->ai_next) {
+      if (a->ai_family != AF_INET && a->ai_family != AF_INET6) continue;
+      size_t an = a->ai_addrlen, nn = a->ai_canonname ? strlen(a->ai_canonname) + 1 : 0;
+      u8* g = (u8*)galloc(48 + an + nn);
+      memset(g, 0, 48);
+      *(int*)(g + 4) = a->ai_family == AF_INET6 ? 23 : a->ai_family; *(int*)(g + 8) = a->ai_socktype; *(int*)(g + 12) = a->ai_protocol; *(u64*)(g + 16) = an;
+      memcpy(g + 48, a->ai_addr, an); sockaddrOut(g + 48, (socklen_t)an); *(u64*)(g + 32) = (u64)(g + 48);
+      if (nn) { memcpy(g + 48 + an, a->ai_canonname, nn); *(u64*)(g + 24) = (u64)(g + 48 + an); }
+      *link = g; link = (u8**)(g + 40);
+    }
+    freeaddrinfo(res);
+    c->gpr[0] = 0;
+  });
+  raw("freeaddrinfo", [](Ctx* c) {
+    for (u8* g = getArg<u8*>(c, 0); g;) { u8* next = *(u8**)(g + 40); gfree(g); g = next; }
+  });
   both("WSAStartup", 115, [](Ctx* c) { u16 v = (u16)getArg<u32>(c, 0); u8* d = getArg<u8*>(c, 1); memset(d, 0, 408); *(u16*)d = v; *(u16*)(d + 2) = 0x202; c->gpr[0] = 0; });
   both("WSACleanup", 116, [](Ctx* c) { c->gpr[0] = 0; });
   both("WSAGetLastError", 111, [](Ctx* c) { c->gpr[0] = (u32)t_err; });

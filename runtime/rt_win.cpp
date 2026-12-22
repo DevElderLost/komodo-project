@@ -1,5 +1,6 @@
 // The Windows functions that the game and its libraries import. Filled in as the game asks for them (see tools/dev.sh).
 #include "rt.h"
+#include <sys/random.h>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -597,6 +598,29 @@ static void reg_win2() {
   DEF("GetCPInfo", [](u32, u32* i) -> int { i[0] = 1; i[1] = '?'; memset(i + 2, 0, 16); return 1; });
   DEF("GetUserDefaultLCID", []() -> u32 { return 0x409; });
   DEF("GetUserDefaultUILanguage", []() -> u16 { return 0x409; });
+  // Mono looks for a P/Invoke symbol in the .exe first and then in every module of this list (snappy, for one)
+  auto enumModules = [](u64, u64* out, u32 cb, u32* needed) -> int {
+    auto& mods = rt_recomp().mods;
+    for (size_t i = 0; i < mods.size() && i < cb / 8; i++) out[i] = Recomp::BASE + mods[i].rva;
+    if (needed) *needed = (u32)(mods.size() * 8);
+    return 1;
+  };
+  DEF("EnumProcessModules", +enumModules);
+  DEF("K32EnumProcessModules", +enumModules);
+  // CryptoAPI, only as a source of random numbers: the provider handle means nothing
+  auto acquire = [](u64* prov, void*, void*, u32, u32) -> int { if (prov) *prov = 1; return 1; };
+  DEF("CryptAcquireContextA", +acquire);
+  DEF("CryptAcquireContextW", +acquire);
+  DEF("CryptReleaseContext", [](u64, u32) -> int { return 1; });
+  DEF("CryptGenRandom", [](u64, u32 n, u8* out) -> int {
+    for (u32 done = 0; done < n;) {
+      ssize_t r = getrandom(out + done, n - done, 0);
+      if (r < 0 && errno == EINTR) continue;
+      if (r <= 0) return 0;
+      done += (u32)r;
+    }
+    return 1;
+  });
   DEF("GetSystemDefaultLCID", []() -> u32 { return 0x409; });
   DEF("GetUserDefaultLangID", []() -> u16 { return 0x409; });
   DEF("GetSystemDefaultLangID", []() -> u16 { return 0x409; });
