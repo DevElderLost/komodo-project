@@ -185,11 +185,24 @@ u64 guest_call(u64 va, std::initializer_list<u64> args) {
 }
 
 // ---- calls out of translated code
+// The bytes around every register that points into the game's memory: shows what the bad size was read from.
+static void dumpRegs(Ctx* c, const char* const* n) {
+  for (int i = 0; i < 16; i++) {
+    u64 p = c->gpr[i];
+    if (i == 4 || p < 64 || !greadable(p - 64) || !greadable(p + 64)) continue;
+    const u8* m = (const u8*)(p - 32);
+    char hex[129], txt[65];
+    for (int k = 0; k < 64; k++) { snprintf(hex + 2 * k, 3, "%02x", m[k]); txt[k] = m[k] >= 32 && m[k] < 127 ? (char)m[k] : '.'; }
+    txt[64] = 0;
+    rlog("mem %s-32: %s |%s|", n[i], hex, txt);
+  }
+}
 static void dumpState(Ctx* c) {
   static const char* n[16] = {"rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"};
   char b[1024]; int k = 0;
   for (int i = 0; i < 16; i++) k += snprintf(b + k, sizeof b - k, "%s=%llx ", n[i], (unsigned long long)c->gpr[i]);
   rlog("%s", b);
+  dumpRegs(c, n);
   for (auto& m : R->mods) rlog("module %x-%x %s", m.rva, m.rva + m.size, m.path.substr(m.path.find_last_of("/\\") + 1).c_str());
   u64 top = (u64)self()->stack + (2 << 20);
   k = snprintf(b, sizeof b, "possible callers:");

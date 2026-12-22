@@ -479,7 +479,7 @@ static void printRead(const char* tag, const ReadNote& r) {
 static void dumpSource(size_t n) {
   if (n > 0xFFFFFFFFu) return;
   int mem = open("/proc/self/mem", O_RDONLY);
-  if (mem < 0) return;
+  if (mem < 0) { rlog("source: cannot open /proc/self/mem"); return; }
   Thread* t = self();
   u64 top = (u64)t->stack + (2 << 20), seen[8];
   int hits = 0;
