@@ -6,6 +6,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cerrno>
+#include <random>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -457,6 +458,13 @@ static void dumpReads() {
     rlog("read: %s at %lld, asked %u, got %ld, starts %s", path, r.at, r.asked, r.got, hex);
   }
 }
+// What Unity does inside its asset cache, in order: a bundle that does not load from there was lost on one of these steps.
+static void cacheTrace(const char* op, const std::string& host, int result) {
+  if (host.find("/Roaming/Unity/") == std::string::npos) return;
+  static std::atomic<int> n{0};
+  size_t k = host.find("/Roaming/Unity/");
+  if (n++ < 500) rlog("cache: %s %d %s", op, result, host.c_str() + k + 15);
+}
 static u64 openFile(const std::string& p, u32 access, u32 share, u32 disp) {
   // write access is also GENERIC_ALL, FILE_WRITE_DATA and FILE_APPEND_DATA, not only GENERIC_WRITE
   bool wr = access & 0x50000006, rd = access & 0x90000001;
@@ -468,6 +476,7 @@ static u64 openFile(const std::string& p, u32 access, u32 share, u32 disp) {
   int fd = open(hp.c_str(), fl, 0644);
   struct stat st;
   if (fd < 0 && errno == EISDIR && disp == 3) fd = open(hp.c_str(), O_RDONLY);  // a handle to a directory
+  if (wr || disp != 3) cacheTrace("open for write", hp, fd >= 0);
   if (fd < 0 && (errno != ENOENT || wr) && !(stat(hp.c_str(), &st) == 0 && disp == 1)) fileFail("open", hp);
   if (fd < 0) { self()->err = errno == ENOENT ? 2 : errno == EEXIST ? 80 : errno == EACCES ? 5 : 3; if (cfg.trace) rlog("open failed: %s", hp.c_str()); return ~0ull; }
   Obj* o = new Obj; o->kind = 4; o->fd = fd;
@@ -775,7 +784,16 @@ static void reg_win2() {
   DEF("GetFileAttributesExW", [](const u16* p, u32, u8* d) -> int { struct stat st; if (isRoot(narrow(p))) { memset(d, 0, 36); *(u32*)d = 0x10; return 1; } if (stat(hostPath(narrow(p).c_str()).c_str(), &st)) { self()->err = 2; if (cfg.trace) rlog("  attrs missing: %s", narrow(p).c_str()); return 0; } if (cfg.trace) rlog("  attrs ok: %s", narrow(p).c_str()); memset(d, 0, 36); *(u32*)d = S_ISDIR(st.st_mode) ? 0x10 : 0x80; *(u64*)(d + 4) = toFiletime(st.st_ctime); *(u64*)(d + 12) = toFiletime(st.st_atime); *(u64*)(d + 20) = toFiletime(st.st_mtime); *(u32*)(d + 28) = (u32)((u64)st.st_size >> 32); *(u32*)(d + 32) = (u32)st.st_size; return 1; });
   DEF("GetFileInformationByHandle", [](u64 h, u8* d) -> int { struct stat st; int fd = fdOf(h); if (fd < 0 || fstat(fd, &st)) return 0; memset(d, 0, 52); *(u32*)d = S_ISDIR(st.st_mode) ? 0x10 : 0x80; *(u64*)(d + 4) = toFiletime(st.st_ctime); *(u64*)(d + 12) = toFiletime(st.st_atime); *(u64*)(d + 20) = toFiletime(st.st_mtime); *(u32*)(d + 32) = (u32)((u64)st.st_size >> 32); *(u32*)(d + 36) = (u32)st.st_size; *(u32*)(d + 40) = 1; return 1; });
   DEF("CreateDirectoryA", [](const char* p, u64) -> int { std::string h = hostPath(p); struct stat st; if (stat(h.c_str(), &st) == 0) { self()->err = 183; return 0; } if (mkdirs(h) && errno != EEXIST) { self()->err = 3; return 0; } return 1; });
-  DEF("CreateDirectoryW", [](const u16* p, u64) -> int { std::string h = hostPath(narrow(p).c_str()); struct stat st; if (stat(h.c_str(), &st) == 0) { self()->err = 183; return 0; } if (mkdirs(h) && errno != EEXIST) { self()->err = 3; return 0; } return 1; });
+  // Unity names its temporary cache folders with a GUID. Left unimplemented it "succeeded" without writing one.
+  DEF("CoCreateGuid", [](u8* g) -> u32 {
+    static std::mutex m; static std::random_device rd;
+    std::lock_guard<std::mutex> l(m);
+    for (int i = 0; i < 16; i += 4) { u32 v = rd(); memcpy(g + i, &v, 4); }
+    g[7] = (g[7] & 0x0F) | 0x40;  // version 4 (Data3, little endian)
+    g[8] = (g[8] & 0x3F) | 0x80;  // variant
+    return 0;
+  });
+  DEF("CreateDirectoryW", [](const u16* p, u64) -> int { std::string h = hostPath(narrow(p).c_str()); cacheTrace("mkdir", h, 0); struct stat st; if (stat(h.c_str(), &st) == 0) { self()->err = 183; return 0; } if (mkdirs(h) && errno != EEXIST) { self()->err = 3; return 0; } return 1; });
   // Unity's asset cache asks for the free space before it stores a bundle: a missing answer means "no room"
   static auto diskFree = [](const std::string& win, u64* avail, u64* total, u64* totalFree) -> int {
     std::string h = win.empty() ? cfg.saveDir : hostPath(win.c_str());
@@ -803,7 +821,7 @@ static void reg_win2() {
   DEF("RemoveDirectoryA", [](const char* p) -> int { return removeDir(p); });
   DEF("RemoveDirectoryW", [](const u16* p) -> int { return removeDir(narrow(p)); });
   static auto removeFile = [](const std::string& h) -> int {
-    if (unlink(h.c_str()) == 0) return 1;
+    if (unlink(h.c_str()) == 0) { cacheTrace("delete", h, 1); return 1; }
     if (errno != ENOENT) fileFail("delete", h);
     self()->err = winError(errno);
     return 0;
@@ -813,7 +831,9 @@ static void reg_win2() {
   DEF("MoveFileExW", [](const u16* a, const u16* b, u32) -> int {
     if (!b) { self()->err = 2; return 0; }
     std::string from = hostPath(narrow(a).c_str()), to = hostPath(narrow(b).c_str());
-    if (rename(from.c_str(), to.c_str()) == 0) return 1;
+    if (rename(from.c_str(), to.c_str()) == 0) { cacheTrace("rename from", from, 1); cacheTrace("rename to", to, 1); return 1; }
+    cacheTrace("rename failed, to", to, 0);
+    if (from.empty()) rlog("cache: rename with an empty source");
     fileFail("rename", from + " -> " + to);
     self()->err = winError(errno); return 0;
   });
