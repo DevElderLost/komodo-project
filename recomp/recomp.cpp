@@ -421,16 +421,19 @@ void Recomp::translate() {
     }
     if (conflict) {  // reached with both flag layouts: emit one version per layout
       st.kindConflicts++;
-      if (!q.jcc || lo[i]) { miss(); continue; }
+      // SETcc and CMOVcc only read the flags, so they can have two versions like a jcc (compilers merge a cmp path and a comiss path
+      // into one "seta al"). Flags that are still needed after the instruction would reach the next one in either layout: not handled.
+      if (q.term || q.call || lo[i]) { miss(); continue; }
       bool fall = i > 0 && nd[i - 1].next == q.rva && !nd[i - 1].term;
       size_t over = 0;
       if (fall && outKind(i - 1) == KInt) over = A.b();  // fallthrough carries integer flags: skip to the second version
       off[i] = u32(A.pos());
-      bool good = emitJcc(q, M, KFp);
+      auto version = [&](int k) { int ko; return q.jcc ? emitJcc(q, M, k) : emitOne(A, x, q.rva, lo[i], k, ko); };
+      if (!version(KFp)) miss();
       fix.push_back({A.b(), q.next});
       if (over) A.here(over);
       alt[q.rva] = A.pos();
-      if (!good || !emitJcc(q, M, KInt)) miss();
+      if (!version(KInt)) miss();
     }
     else if (q.call || M == ZYDIS_MNEMONIC_JMP) {
       if (!q.target) {
