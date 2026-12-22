@@ -152,6 +152,7 @@ static u64 vAlloc(u64 addr, size_t size, u32 type, u32 prot) {
 struct ThreadStart { u64 fn, arg; Obj* o; };
 static void* threadMain(void* p) {
   ThreadStart* t = (ThreadStart*)p;
+  { std::unique_lock<std::mutex> l(t->o->m); t->o->cv.wait(l, [&] { return t->o->maxCount == 0; }); }  // maxCount 1: created suspended
   u32 code = (u32)guest_call(t->fn, {t->arg});
   { std::lock_guard<std::mutex> l(t->o->m); t->o->exitCode = code; t->o->sig = true; }
   t->o->cv.notify_all();
@@ -336,8 +337,8 @@ void reg_win() {
     }
   });
   DEF("CloseHandle", [](u64 h) -> int { std::lock_guard<std::mutex> l(g_hm); return g_handles.count(h) ? 1 : 1; });
-  DEF("CreateThread", [](u64, u64, u64 fn, u64 arg, u32, u32* tid) -> u64 {
-    Obj* o = new Obj; o->kind = 3;
+  DEF("CreateThread", [](u64, u64, u64 fn, u64 arg, u32 flags, u32* tid) -> u64 {
+    Obj* o = new Obj; o->kind = 3; o->maxCount = (flags & 4) ? 1 : 0;
     ThreadStart* t = new ThreadStart{fn, arg, o};
     pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&at, 1 << 20);
     pthread_t th;
@@ -385,6 +386,18 @@ static void reg_win2() {
   });
   DEF("TryAcquireSRWLockExclusive", [](u64 p) -> u8 { return lockOf(p)->try_lock(); });
   DEF("TryAcquireSRWLockShared", [](u64 p) -> u8 { return lockOf(p)->try_lock(); });
+  DEF("ResumeThread", [](u64 h) -> u32 { Obj* o = getObj(h); if (!o) return 0xFFFFFFFFu; u32 prev; { std::lock_guard<std::mutex> l(o->m); prev = (u32)o->maxCount; o->maxCount = 0; } o->cv.notify_all(); return prev; });
+  DEF("SuspendThread", [](u64) -> u32 { return 0; });
+  DEF("AreFileApisANSI", []() -> int { return 1; });
+  DEF("AllocateLocallyUniqueId", [](u64* id) -> int { static std::atomic<u64> n{1000}; id[0] = n++; return 1; });
+  DEF("VerSetConditionMask", [](u64 m, u32 t, u8 c) -> u64 { return m | ((u64)c << ((t & 0x1f) % 8 * 3)); });
+  DEF("VerifyVersionInfoW", [](void*, u32, u64) -> int { return 1; });
+  DEF("VerifyVersionInfoA", [](void*, u32, u64) -> int { return 1; });
+  DEF("EventRegister", [](const void*, u64, u64, u64* h) -> u32 { if (h) *h = 1; return 0; });
+  DEF("EventUnregister", [](u64) -> u32 { return 0; });
+  DEF("EventSetInformation", [](u64, u32, void*, u32) -> u32 { return 0; });
+  DEF("EventWrite", [](u64, const void*, u32, void*) -> u32 { return 0; });
+  DEF("EventEnabled", [](u64, const void*) -> u8 { return 0; });
   // pointers are not obfuscated here
   DEF("EncodePointer", [](u64 p) -> u64 { return p; });
   DEF("DecodePointer", [](u64 p) -> u64 { return p; });
@@ -556,7 +569,7 @@ static void reg_win2() {
   DEF("CreateFileA", [](const char* p, u32 a, u32 s, u64, u32 d, u32, u64) -> u64 { return openFile(p, a, s, d); });
   DEF("CreateFileW", [](const u16* p, u32 a, u32 s, u64, u32 d, u32, u64) -> u64 { return openFile(narrow(p), a, s, d); });
   DEF("ReadFile", [](u64 h, void* b, u32 n, u32* got, u64) -> int { int fd = fdOf(h); if (fd < 0) { self()->err = 6; return 0; } ssize_t r = read(fd, b, n); if (r < 0) { self()->err = 5; return 0; } if (got) *got = (u32)r; return 1; });
-  DEF("WriteFile", [](u64 h, const void* b, u32 n, u32* put, u64) -> int { int fd = fdOf(h); if (fd < 0) { self()->err = 6; return 0; } ssize_t r = write(fd, b, n); if (r < 0) { self()->err = 5; return 0; } if (put) *put = (u32)r; return 1; });
+  DEF("WriteFile", [](u64 h, const void* b, u32 n, u32* put, u64) -> int { if (h == 0x14 || h == 0x18) { rt_guest_out(h == 0x18 ? 2 : 1, (const char*)b, n); if (put) *put = n; return 1; } int fd = fdOf(h); if (fd < 0) { self()->err = 6; return 0; } ssize_t r = write(fd, b, n); if (r < 0) { self()->err = 5; return 0; } if (put) *put = (u32)r; return 1; });
   DEF("FlushFileBuffers", [](u64) -> int { return 1; });
   DEF("SetFilePointerEx", [](u64 h, i64 off, i64* np, u32 how) -> int { int fd = fdOf(h); if (fd < 0) return 0; off_t r = lseek(fd, off, how == 0 ? SEEK_SET : how == 1 ? SEEK_CUR : SEEK_END); if (r < 0) return 0; if (np) *np = r; return 1; });
   DEF("SetFilePointer", [](u64 h, int32_t lo, int32_t* hi, u32 how) -> u32 { int fd = fdOf(h); if (fd < 0) return 0xFFFFFFFFu; i64 off = lo; if (hi) off |= (i64)*hi << 32; off_t r = lseek(fd, off, how == 0 ? SEEK_SET : how == 1 ? SEEK_CUR : SEEK_END); if (hi) *hi = (int32_t)(r >> 32); return (u32)r; });

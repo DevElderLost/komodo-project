@@ -10,6 +10,21 @@
 #endif
 Config cfg;
 static std::recursive_mutex g_logm;
+// what the game writes to its standard output and error ends up in the log (the phone has no console)
+void rt_guest_out(int fd, const char* p, size_t n) {
+  static std::mutex m; static std::string buf[3];
+  std::lock_guard<std::mutex> l(m);
+  std::string& b = buf[fd < 3 ? fd : 2];
+  b.append(p, n);
+  size_t at;
+  while ((at = b.find('\n')) != std::string::npos) {
+    std::string line = b.substr(0, at);
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    b.erase(0, at + 1);
+    if (!line.empty()) rlog("[%s] %s", fd == 1 ? "out" : "err", line.c_str());
+  }
+  if (b.size() > 4000) { rlog("[%s] %s", fd == 1 ? "out" : "err", b.c_str()); b.clear(); }
+}
 void (*rt_log_sink)(const char*) = nullptr;  // the host can keep a copy of the log (a file on the phone)
 void rlog(const char* f, ...) {
   std::lock_guard<std::recursive_mutex> l(g_logm);
@@ -227,7 +242,7 @@ bool rt_start(Recomp& r, std::string& err) {
   host_code_rwx(code + codeLen, dynLen);
   dbt_init(code, code + codeLen, dynLen, r);
   g_code = code;
-  reg_win(); reg_crt(); reg_shell(); reg_user(); reg_vulkan();
+  reg_win(); reg_crt(); reg_shell(); reg_user(); reg_vulkan(); reg_net();
   g_count = new std::vector<std::atomic<u32>>(r.imports.size());
   int missing = 0;
   for (auto& m : r.imports) {

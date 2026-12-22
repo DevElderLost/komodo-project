@@ -31,3 +31,9 @@ Not in the sandbox either: `Mono/etc` (its config), `level0`, `resources.assets`
   `ret` follows the host call frames {lr, guest return address} so that Mono's trampolines (they replace the return address) work,
 - `repe/repne cmps/scas`, `fnstcw`, atomic operations on addresses that are not aligned (plain copy), file mappings, `LoadLibrary` of managed assemblies,
 - user32 (windows, messages, displays), registry and COM stubs (`rt_user.cpp`).
+
+## First run on a phone (21 December 2026, SD 6s Gen 1, Adreno 610, DXVK 1.10.3 + stock driver)
+Everything starts, Mono and Unity run, DXVK creates Vulkan instances on the phone's own driver (`vulkan: instance created`).
+Then Unity checks the Windows version (`VerifyVersionInfoW`, was missing) and shows a dialog (`DialogBoxParamW`), exit code 1.
+Added after that: the version check, the output of the game to stdout/stderr in the log (`[out]`/`[err]`), threads that start suspended, Winsock on BSD sockets (`rt_net.cpp`),
+the three `vk*DebugReport*` names. DXVK writes `DurangoV2_d3d11.log` and `DurangoV2_dxgi.log` into the game folder, Unity writes `DurangoV2_Data/output_log.txt`: send them with `run.log`.

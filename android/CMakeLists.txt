@@ -8,7 +8,7 @@ endforeach()
 add_subdirectory(${P}/third_party/zydis zydis)
 set(RT ${P}/runtime)
 add_library(durango_native SHARED ${P}/recomp/recomp.cpp ${P}/recomp/emit_int.cpp ${P}/recomp/emit_vec.cpp ${P}/native/analyze_jni.cpp
-  ${RT}/host_android.cpp ${RT}/rt_core.cpp ${RT}/rt_win.cpp ${RT}/rt_crt.cpp ${RT}/rt_emu.cpp ${RT}/rt_shell.cpp ${RT}/rt_user.cpp ${RT}/rt_dbt.cpp ${RT}/rt_vulkan.cpp ${RT}/vulkan_names.cpp ${RT}/dynamic_names.cpp)
+  ${RT}/host_android.cpp ${RT}/rt_core.cpp ${RT}/rt_win.cpp ${RT}/rt_crt.cpp ${RT}/rt_emu.cpp ${RT}/rt_shell.cpp ${RT}/rt_user.cpp ${RT}/rt_dbt.cpp ${RT}/rt_vulkan.cpp ${RT}/rt_net.cpp ${RT}/vulkan_names.cpp ${RT}/dynamic_names.cpp)
 target_include_directories(durango_native PRIVATE ${P}/recomp ${P}/runtime)
 target_compile_options(durango_native PRIVATE -O2 -g -fno-strict-aliasing)
 target_link_libraries(durango_native PRIVATE Zydis log android dl)

@@ -119,6 +119,7 @@ vkCreateCommandPool
 vkCreateComputePipelines
 vkCreateCuFunctionNVX
 vkCreateCuModuleNVX
+vkCreateDebugReportCallbackEXT
 vkCreateDebugUtilsMessengerEXT
 vkCreateDescriptorPool
 vkCreateDescriptorSetLayout
@@ -141,11 +142,13 @@ vkCreateSemaphore
 vkCreateShaderModule
 vkCreateSwapchainKHR
 vkCreateWin32SurfaceKHR
+vkDebugReportMessageEXT
 vkDestroyBuffer
 vkDestroyBufferView
 vkDestroyCommandPool
 vkDestroyCuFunctionNVX
 vkDestroyCuModuleNVX
+vkDestroyDebugReportCallbackEXT
 vkDestroyDebugUtilsMessengerEXT
 vkDestroyDescriptorPool
 vkDestroyDescriptorSetLayout

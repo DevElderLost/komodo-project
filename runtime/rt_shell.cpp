@@ -68,12 +68,4 @@ void reg_shell() {
   DEF("InterlockedFlushSList", [](u64* h) -> u64 { std::lock_guard<std::mutex> l(g_sl); u64 e = h[0]; h[0] = 0; h[1] = 0; return e; });
   DEF("QueryDepthSList", [](u64* h) -> u16 { return (u16)h[1]; });
   // ---- winsock (just enough to start; real sockets come later)
-  DEF("#115", [](u16 v, u8* d) -> int { memset(d, 0, 408); *(u16*)d = v; *(u16*)(d + 2) = 0x202; return 0; });  // WSAStartup
-  DEF("WSAStartup", [](u16 v, u8* d) -> int { memset(d, 0, 408); *(u16*)d = v; *(u16*)(d + 2) = 0x202; return 0; });
-  DEF("#116", []() -> int { return 0; });
-  DEF("WSACleanup", []() -> int { return 0; });
-  DEF("#111", []() -> int { return 0; });
-  DEF("WSAGetLastError", []() -> int { return 0; });
-  DEF("#112", [](int) {});
-  DEF("WSASetLastError", [](int) {});
 }

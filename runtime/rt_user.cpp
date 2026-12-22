@@ -44,6 +44,12 @@ void reg_user() {
   // ---- messages: nothing arrives yet
   DEF("MessageBoxA", [](u64, const char* t, const char* c, u32) -> int { rlog("MESSAGE BOX '%s': %s", c ? c : "", t ? t : ""); return 1; });
   DEF("MessageBoxW", [](u64, const u16* t, const u16* c, u32) -> int { rlog("MESSAGE BOX '%s': %s", nar(c).c_str(), nar(t).c_str()); return 1; });
+  DEF("DialogBoxParamW", [](u64, const void*, u64, u64, i64) -> i64 { rlog("the game asks for a dialog box (DialogBoxParamW)"); return 1; });
+  DEF("DialogBoxParamA", [](u64, const void*, u64, u64, i64) -> i64 { rlog("the game asks for a dialog box (DialogBoxParamA)"); return 1; });
+  DEF("EndDialog", [](u64, i64) -> int { return 1; });
+  DEF("ImmGetContext", [](u64) -> u64 { return 0; });
+  DEF("ImmReleaseContext", [](u64, u64) -> int { return 1; });
+  DEF("ImmAssociateContext", [](u64, u64) -> u64 { return 0; });
   DEF("PeekMessageA", [](void*, u64, u32, u32, u32) -> int { return 0; });
   DEF("PeekMessageW", [](void*, u64, u32, u32, u32) -> int { return 0; });
   DEF("GetMessageA", [](void*, u64, u32, u32) -> int { for (;;) sleep(1); });

@@ -11,6 +11,7 @@
 #include <unistd.h>
 #include <unordered_map>
 
+static bool stdOut(FILE* f, const void* p, size_t n);
 // ---- FILE: the guest sees a 48 byte block (msvcrt's size), we map it to a host FILE
 static std::mutex g_fm;
 static std::unordered_map<u64, FILE*> g_files;
@@ -78,14 +79,15 @@ static void shimPrintf(const char* n, int fmtIdx, int outKind) {
   raw(n, [=](Ctx* c) {
     const char* f = getArg<const char*>(c, fmtIdx);
     std::string s = vfmt(f, [c, fmtIdx](int i) -> u64 { return getArg<u64>(c, fmtIdx + 1 + i); }, 0);
-    if (outKind == 0) { fwrite(s.data(), 1, s.size(), stdout); }
-    else if (outKind == 1) { FILE* o = hf(getArg<u64>(c, 0)); if (o) fwrite(s.data(), 1, s.size(), o); }
+    if (outKind == 0) { rt_guest_out(1, s.data(), s.size()); }
+    else if (outKind == 1) { FILE* o = hf(getArg<u64>(c, 0)); if (o && !stdOut(o, s.data(), s.size())) fwrite(s.data(), 1, s.size(), o); }
     else if (outKind == 2) { char* d = getArg<char*>(c, 0); memcpy(d, s.c_str(), s.size() + 1); }
     c->gpr[0] = (u32)s.size();
   });
 }
 
 static thread_local int t_errno;
+static bool stdOut(FILE* f, const void* p, size_t n) { if (f == stdout || f == stderr) { rt_guest_out(f == stderr ? 2 : 1, (const char*)p, n); return true; } return false; }
 static void atexitNop() {}
 
 void reg_crt() {
@@ -154,10 +156,10 @@ void reg_crt() {
   DEF("fclose", [](u64 p) -> int { FILE* f = hf(p); if (!f) return -1; if (f == stdin || f == stdout || f == stderr) return 0; { std::lock_guard<std::mutex> l(g_fm); g_files.erase(p); } gfree((void*)p); return fclose(f); });
   DEF("fflush", [](u64 p) -> int { return p ? (hf(p) ? fflush(hf(p)) : -1) : fflush(nullptr); });
   DEF("fread", [](void* b, size_t s, size_t n, u64 p) -> size_t { FILE* f = hf(p); return f ? fread(b, s, n, f) : 0; });
-  DEF("fwrite", [](const void* b, size_t s, size_t n, u64 p) -> size_t { FILE* f = hf(p); return f ? fwrite(b, s, n, f) : 0; });
-  DEF("fputs", [](const char* s, u64 p) -> int { FILE* f = hf(p); return f ? fputs(s, f) : -1; });
-  DEF("fputc", [](int c, u64 p) -> int { FILE* f = hf(p); return f ? fputc(c, f) : -1; });
-  DEF("putc", [](int c, u64 p) -> int { FILE* f = hf(p); return f ? fputc(c, f) : -1; });
+  DEF("fwrite", [](const void* b, size_t s, size_t n, u64 p) -> size_t { FILE* f = hf(p); if (f && stdOut(f, b, s * n)) return n; return f ? fwrite(b, s, n, f) : 0; });
+  DEF("fputs", [](const char* s, u64 p) -> int { FILE* f = hf(p); if (f && stdOut(f, s, strlen(s))) return 1; return f ? fputs(s, f) : -1; });
+  DEF("fputc", [](int c, u64 p) -> int { FILE* f = hf(p); char ch = (char)c; if (f && stdOut(f, &ch, 1)) return c & 255; return f ? fputc(c, f) : -1; });
+  DEF("putc", [](int c, u64 p) -> int { FILE* f = hf(p); char ch = (char)c; if (f && stdOut(f, &ch, 1)) return c & 255; return f ? fputc(c, f) : -1; });
   DEF("getc", [](u64 p) -> int { FILE* f = hf(p); return f ? fgetc(f) : -1; });
   DEF("ungetc", [](int c, u64 p) -> int { FILE* f = hf(p); return f ? ungetc(c, f) : -1; });
   DEF("getwc", [](u64) -> u32 { return 0xFFFF; });
@@ -170,7 +172,7 @@ void reg_crt() {
   DEF("remove", [](const char* p) -> int { return remove(hostPath(p).c_str()); });
   DEF("_fileno", [](u64 p) -> int { FILE* f = hf(p); return f ? fileno(f) : -1; });
   DEF("_read", [](int fd, void* b, u32 n) -> int { return (int)read(fd, b, n); });
-  DEF("_write", [](int fd, const void* b, u32 n) -> int { return (int)write(fd, b, n); });
+  DEF("_write", [](int fd, const void* b, u32 n) -> int { if (fd == 1 || fd == 2) { rt_guest_out(fd, (const char*)b, n); return (int)n; } return (int)write(fd, b, n); });
   DEF("_lseeki64", [](int fd, i64 o, int w) -> i64 { return lseek(fd, o, w); });
   DEF("_filelengthi64", [](int fd) -> i64 { struct stat s; return fstat(fd, &s) ? -1 : (i64)s.st_size; });
   DEF("_fstat64", [](int fd, u8* o) -> int {
@@ -179,11 +181,12 @@ void reg_crt() {
     *(i64*)(o + 32) = s.st_atime; *(i64*)(o + 40) = s.st_mtime; *(i64*)(o + 48) = s.st_ctime; return 0;
   });
   shimPrintf("printf", 0, 0);
+  shimPrintf("wsprintfA", 1, 2);
   shimPrintf("sprintf", 1, 2);
   shimPrintf("fprintf", 1, 1);
   raw("vfprintf", [](Ctx* c) {
     FILE* o = hf(getArg<u64>(c, 0)); std::string s = vfmt(getArg<const char*>(c, 1), vaArgs(getArg<u64>(c, 2)), 0);
-    if (o) fwrite(s.data(), 1, s.size(), o); c->gpr[0] = (u32)s.size();
+    if (o && !stdOut(o, s.data(), s.size())) fwrite(s.data(), 1, s.size(), o); c->gpr[0] = (u32)s.size();
   });
   // ---- threads started by the CRT
   DEF("_beginthreadex", [](u64 sec, u32 stack, u64 fn, u64 arg, u32 flags, u32* tid) -> u64 {
