@@ -200,6 +200,19 @@ void reg_vulkan() {
     struct { u32 sType; u32 pad; u64 pNext; u32 flags; u32 pad2; u64 window; } ci = {1000008000u, 0, 0, 0, 0, win};  // VkAndroidSurfaceCreateInfoKHR
     c->gpr[0] = (u32)((u64(*)(u64, u64, u64, u64))f)(getArg<u64>(c, 0), (u64)&ci, getArg<u64>(c, 2), getArg<u64>(c, 3));
   });
+  // Android answers SUBOPTIMAL (1000001003) for as long as the screen is rotated against the panel. DXVK rebuilds the whole
+  // swap chain every time it sees that, so it is told that all is well. Real errors (out of date) pass through.
+  for (const char* name : {"vkAcquireNextImageKHR", "vkAcquireNextImage2KHR", "vkQueuePresentKHR"})
+    raw(name, [name](Ctx* c) {
+      const u8* info = getArg<const u8*>(c, 1);
+      forward(c, name);
+      if ((int32_t)c->gpr[0] == 1000001003) c->gpr[0] = 0;
+      if (!strcmp(name, "vkQueuePresentKHR") && info) {
+        int32_t* each = *(int32_t* const*)(info + 56);
+        u32 n = *(const u32*)(info + 32);
+        if (each) for (u32 i = 0; i < n; i++) if (each[i] == 1000001003) each[i] = 0;
+      }
+    });
   raw("vkGetPhysicalDeviceWin32PresentationSupportKHR", [](Ctx* c) { c->gpr[0] = 1; });
   // floating point arguments arrive in XMM registers on Windows
   raw("vkCmdSetLineWidth", [](Ctx* c) { if (void* f = hostFn("vkCmdSetLineWidth")) ((void (*)(u64, float))f)(getArg<u64>(c, 0), getArg<float>(c, 1)); });

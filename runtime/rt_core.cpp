@@ -32,6 +32,12 @@ void rlog(const char* f, ...) {
   va_list a;
   char b[2048];
   va_start(a, f); vsnprintf(b, sizeof b, f, a); va_end(a);
+  // The same line over and over (a library that keeps being looked for) costs seconds of loading: the file is flushed each time.
+  static std::unordered_map<std::string, u32> seen;
+  if (seen.size() > 20000) seen.clear();
+  u32 times = ++seen[b];
+  if (times > 5) return;
+  if (times == 5) strncat(b, " (repeats are not logged)", sizeof b - strlen(b) - 1);
 #ifdef __ANDROID__
   __android_log_print(ANDROID_LOG_INFO, "komodo", "%s", b);
 #endif

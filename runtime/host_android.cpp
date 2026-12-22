@@ -30,6 +30,8 @@ extern std::atomic<int> g_frames;
 void dbt_names(u64 guestSp, u64 obj);
 void gles_names(std::vector<std::string>& dyn);
 void reg_gles();
+void audio_names(std::vector<std::string>& dyn);  // xaudio2.cpp
+void reg_audio();
 
 static Recomp g_rec;
 static u8* g_codeAt; static size_t g_codeLen;
@@ -146,7 +148,9 @@ static void* gameMain(void* p) {
   rlog("%s", report.c_str());
   if (mods.size() < 3) { rlog("modules are missing: DurangoV2.exe, UnityPlayer.dll and mono.dll are needed"); return nullptr; }
   for (const char* const* n = kDynamicNames; *n; n++) g_rec.dyn.push_back(*n);
-  if (cfg.gles) { gles_names(g_rec.dyn); rt_extra_reg = reg_gles; }
+  if (cfg.gles) gles_names(g_rec.dyn);
+  audio_names(g_rec.dyn);
+  rt_extra_reg = [] { if (cfg.gles) reg_gles(); reg_audio(); };
   std::string err;
   if (!g_rec.load(mods, err)) { rlog("load failed: %s", err.c_str()); return nullptr; }
   std::string cache = st->files + "/game_" + st->mode + ".cache";  // one per mode, so switching does not translate again every time
