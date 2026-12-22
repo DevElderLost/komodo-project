@@ -369,3 +369,10 @@ vkCmdBeginRenderPass2KHR
 vkCmdNextSubpass2KHR
 vkCmdEndRenderPass2KHR
 vkGetBufferDeviceAddressKHR
+
+RegisterTouchWindow
+UnregisterTouchWindow
+GetTouchInputInfo
+CloseTouchInputHandle
+GetAsyncKeyState
+GetCursorPos

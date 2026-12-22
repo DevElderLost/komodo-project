@@ -1,6 +1,8 @@
 // user32, registry and COM basics. The windows are not real yet: a handle with a size and a window procedure, enough to start the game.
 #include "rt.h"
+#include <algorithm>
 #include <cstring>
+#include <deque>
 #include <unistd.h>
 #include <map>
 #include <mutex>
@@ -16,6 +18,7 @@ static std::mutex g_wm;
 static std::map<u64, Wnd> g_wnds;
 static std::map<std::string, u64> g_classes;  // lower case name -> window procedure
 static u64 g_nextWnd = 0x10010;
+static u32 g_uiThread = 0;  // the thread that owns the windows and reads their messages
 int g_screenW = 1280, g_screenH = 720;  // the host sets the size of the real screen
 #define kScreenW g_screenW
 #define kScreenH g_screenH
@@ -26,6 +29,7 @@ static u64 createWindow(u32 ex, const std::string& cls, const std::string& title
   Wnd win; win.cls = cls; win.title = title; win.style = style; win.ex = ex; win.parent = parent;
   win.x = x == (int)0x80000000 ? 0 : x; win.y = y == (int)0x80000000 ? 0 : y; win.w = w == (int)0x80000000 ? kScreenW : w; win.h = h == (int)0x80000000 ? kScreenH : h;
   { std::lock_guard<std::mutex> l(g_wm); auto it = g_classes.find(lower(cls)); win.proc = it == g_classes.end() ? 0 : it->second; }
+  if (!g_uiThread) g_uiThread = self()->id;
   u64 h2;
   { std::lock_guard<std::mutex> l(g_wm); h2 = g_nextWnd; g_nextWnd += 0x10; g_wnds[h2] = win; }
   if (win.proc) {  // the window procedure sees the creation, as on Windows
@@ -40,8 +44,79 @@ static u64 createWindow(u32 ex, const std::string& cls, const std::string& title
 }
 static void rect(int32_t* r, int w, int h) { r[0] = 0; r[1] = 0; r[2] = w; r[3] = h; }
 
+// ---- touch: Android fingers become WM_TOUCH (multi-touch); the first finger is also the mouse, as on Windows
+struct TouchPoint { int x, y; u32 id, flags; };
+struct Msg { u32 msg; u64 w; i64 l; int x, y; u64 extra; };
+static std::mutex g_qm;
+static std::deque<Msg> g_queue;
+static std::map<u64, TouchPoint> g_touches;
+static u64 g_nextTouch = 1, g_msgExtra = 0;
+static int g_mouseX = -1, g_mouseY = -1, g_primary = -1;
+static bool g_mouseDown = false, g_focused = false;
+
+void rt_touch(int phase, int id, float fx, float fy) {
+  int x = std::max(0, std::min(kScreenW - 1, (int)(fx * kScreenW))), y = std::max(0, std::min(kScreenH - 1, (int)(fy * kScreenH)));
+  std::lock_guard<std::mutex> l(g_qm);
+  if (g_queue.size() > 512 && phase == 1) return;  // the game is not reading: drop moves, never downs or ups
+  if (!g_focused) { g_focused = true; for (u32 m : {0x1Cu, 0x06u, 0x07u}) g_queue.push_back({m, m == 0x07 ? 0u : 1u, 0, x, y, 0}); }
+  if (phase == 0 && g_primary < 0) g_primary = id;
+  bool primary = id == g_primary;
+  u32 flags = (phase == 0 ? 2 | 8 : phase == 1 ? 1 | 8 : 4) | (primary ? 0x10 : 0);
+  u64 h = g_nextTouch++;
+  g_touches[h] = {x, y, (u32)id + 1, flags};
+  if (g_touches.size() > 1024) g_touches.erase(g_touches.begin());
+  g_queue.push_back({0x240, 1, (i64)h, x, y, 0});  // WM_TOUCH
+  if (!primary) return;
+  g_mouseX = x; g_mouseY = y; g_mouseDown = phase != 2;
+  i64 pos = ((i64)y << 16) | x;
+  auto mouse = [&](u32 m, u64 w) { g_queue.push_back({m, w, pos, x, y, 0xFF515780}); };  // marked as made from touch
+  mouse(0x200, g_mouseDown ? 1 : 0);
+  if (phase == 0) mouse(0x201, 1);
+  if (phase == 2) { mouse(0x202, 0); g_primary = -1; }
+}
+static u64 gameWindow(u64* proc) {
+  std::lock_guard<std::mutex> l(g_wm);
+  u64 h = 0; u64 p = 0;
+  for (auto& k : g_wnds) if (k.second.proc) { h = k.first; p = k.second.proc; if (lower(k.second.cls) == "unitywndclass") break; }
+  if (proc) *proc = p;
+  return h;
+}
+static int peek(u8* m, u32 lo, u32 hi, u32 flags) {
+  if (self()->id != g_uiThread) return 0;
+  u64 h = gameWindow(nullptr);
+  std::lock_guard<std::mutex> l(g_qm);
+  for (auto it = g_queue.begin(); it != g_queue.end(); ++it) {
+    if ((lo || hi) && (it->msg < lo || it->msg > hi)) continue;
+    memset(m, 0, 48);
+    *(u64*)m = h; *(u32*)(m + 8) = it->msg; *(u64*)(m + 16) = it->w; *(i64*)(m + 24) = it->l; *(int*)(m + 36) = it->x; *(int*)(m + 40) = it->y;
+    g_msgExtra = it->extra;
+    if (flags & 1) g_queue.erase(it);  // PM_REMOVE
+    return 1;
+  }
+  return 0;
+}
+static i64 dispatch(const u8* m) {
+  u64 proc = 0; gameWindow(&proc);
+  return proc ? (i64)guest_call(proc, {*(const u64*)m, *(const u32*)(m + 8), *(const u64*)(m + 16), *(const u64*)(m + 24)}) : 0;
+}
+static int getMessage(u8* m, u64, u32 lo, u32 hi) { while (!peek(m, lo, hi, 1)) usleep(5000); return 1; }
+static int16_t keyState(int vk) { return vk == 1 && g_mouseDown ? (int16_t)0x8000 : 0; }
+
 void reg_user() {
-  // ---- messages: nothing arrives yet
+  DEF("RegisterTouchWindow", [](u64, u32) -> int { rlog("touch: the game registered for multi-touch"); return 1; });
+  DEF("UnregisterTouchWindow", [](u64) -> int { return 1; });
+  DEF("GetTouchInputInfo", [](u64 h, u32 n, u8* out, int size) -> int {
+    std::lock_guard<std::mutex> l(g_qm);
+    auto it = g_touches.find(h);
+    if (it == g_touches.end() || !n || size < 48) return 0;
+    memset(out, 0, 48);
+    *(int*)out = it->second.x * 100; *(int*)(out + 4) = it->second.y * 100;
+    *(u32*)(out + 16) = it->second.id; *(u32*)(out + 20) = it->second.flags;
+    return 1;
+  });
+  DEF("CloseTouchInputHandle", [](u64 h) -> int { std::lock_guard<std::mutex> l(g_qm); g_touches.erase(h); return 1; });
+  DEF("GetMessageExtraInfo", []() -> u64 { return g_msgExtra; });
+  // ---- messages: only touch and mouse arrive, on the thread that created the window
   DEF("MessageBoxA", [](u64, const char* t, const char* c, u32) -> int { rlog("MESSAGE BOX '%s': %s", c ? c : "", t ? t : ""); return 1; });
   DEF("MessageBoxW", [](u64, const u16* t, const u16* c, u32) -> int { rlog("MESSAGE BOX '%s': %s", nar(c).c_str(), nar(t).c_str()); return 1; });
   DEF("DialogBoxParamW", [](u64, const void*, u64, u64, i64) -> i64 { rlog("the game asks for a dialog box (DialogBoxParamW)"); return 1; });
@@ -50,13 +125,13 @@ void reg_user() {
   DEF("ImmGetContext", [](u64) -> u64 { return 0; });
   DEF("ImmReleaseContext", [](u64, u64) -> int { return 1; });
   DEF("ImmAssociateContext", [](u64, u64) -> u64 { return 0; });
-  DEF("PeekMessageA", [](void*, u64, u32, u32, u32) -> int { return 0; });
-  DEF("PeekMessageW", [](void*, u64, u32, u32, u32) -> int { return 0; });
-  DEF("GetMessageA", [](void*, u64, u32, u32) -> int { for (;;) sleep(1); });
-  DEF("GetMessageW", [](void*, u64, u32, u32) -> int { for (;;) sleep(1); });
+  DEF("PeekMessageA", [](u8* m, u64, u32 lo, u32 hi, u32 f) -> int { return peek(m, lo, hi, f); });
+  DEF("PeekMessageW", [](u8* m, u64, u32 lo, u32 hi, u32 f) -> int { return peek(m, lo, hi, f); });
+  DEF("GetMessageA", +getMessage);
+  DEF("GetMessageW", +getMessage);
   DEF("TranslateMessage", [](void*) -> int { return 0; });
-  DEF("DispatchMessageA", [](void*) -> i64 { return 0; });
-  DEF("DispatchMessageW", [](void*) -> i64 { return 0; });
+  DEF("DispatchMessageA", +dispatch);
+  DEF("DispatchMessageW", +dispatch);
   DEF("PostMessageA", [](u64, u32, u64, i64) -> int { return 1; });
   DEF("PostMessageW", [](u64, u32, u64, i64) -> int { return 1; });
   DEF("PostQuitMessage", [](int) {});
@@ -118,14 +193,14 @@ void reg_user() {
   DEF("LoadCursorW", [](u64, const void*) -> u64 { return 0x30002; });
   DEF("SetCursor", [](u64) -> u64 { return 0; });
   DEF("ShowCursor", [](int s) -> int { return s ? 1 : -1; });
-  DEF("GetCursorPos", [](int32_t* p) -> int { p[0] = kScreenW / 2; p[1] = kScreenH / 2; return 1; });
+  DEF("GetCursorPos", [](int32_t* p) -> int { p[0] = g_mouseX < 0 ? kScreenW / 2 : g_mouseX; p[1] = g_mouseY < 0 ? kScreenH / 2 : g_mouseY; return 1; });
   DEF("SetCursorPos", [](int, int) -> int { return 1; });
   DEF("ClipCursor", [](const void*) -> int { return 1; });
   DEF("GetClipCursor", [](int32_t* r) -> int { rect(r, kScreenW, kScreenH); return 1; });
   DEF("SetCapture", [](u64) -> u64 { return 0; });
   DEF("ReleaseCapture", []() -> int { return 1; });
-  DEF("GetKeyState", [](int) -> int16_t { return 0; });
-  DEF("GetAsyncKeyState", [](int) -> int16_t { return 0; });
+  DEF("GetKeyState", +keyState);
+  DEF("GetAsyncKeyState", +keyState);
   DEF("GetKeyboardLayout", [](u32) -> u64 { return 0x04090409; });
   DEF("MapVirtualKeyA", [](u32 c, u32) -> u32 { return c; });
   DEF("MapVirtualKeyW", [](u32 c, u32) -> u32 { return c; });
@@ -135,7 +210,7 @@ void reg_user() {
   DEF("SystemParametersInfoA", [](u32, u32, void*, u32) -> int { return 1; });
   DEF("SystemParametersInfoW", [](u32, u32, void*, u32) -> int { return 1; });
   DEF("GetSystemMetrics", [](int i) -> int {
-    switch (i) { case 0: case 16: return kScreenW; case 1: case 17: return kScreenH; case 4: return 23; case 5: case 6: return 1; case 7: case 8: return 3; case 15: return 20; case 32: case 33: return 4; case 78: return kScreenW; case 79: return kScreenH; case 80: return 1; case 43: return 3; default: return 0; }
+    switch (i) { case 94: return 0xC0; case 95: return 10; case 0: case 16: return kScreenW; case 1: case 17: return kScreenH; case 4: return 23; case 5: case 6: return 1; case 7: case 8: return 3; case 15: return 20; case 32: case 33: return 4; case 78: return kScreenW; case 79: return kScreenH; case 80: return 1; case 43: return 3; default: return 0; }
   });
   // ---- displays
   DEF("EnumDisplayDevicesA", [](const char*, u32 i, u8* d, u32) -> int { if (i) return 0; memset(d + 4, 0, 292); putA((char*)d + 4, "\\\\.\\DISPLAY1", 32); putA((char*)d + 36, "Komodo GPU", 128); *(u32*)(d + 164) = 5; return 1; });
@@ -166,7 +241,7 @@ void reg_user() {
   DEF("CoInitialize", [](void*) -> int32_t { return 0; });
   DEF("CoInitializeEx", [](void*, u32) -> int32_t { return 0; });
   DEF("CoUninitialize", []() {});
-  DEF("CoCreateInstance", [](const void*, void*, u32, const void*, void** o) -> int32_t { if (o) *o = nullptr; return (int32_t)0x80040154; });
+  DEF("CoCreateInstance", [](const u32* c, void*, u32, const u32* i, void** o) -> int32_t { if (c && i) rlog("CoCreateInstance: not available, CLSID %08x-%08x-%08x-%08x IID %08x", c[0], c[1], c[2], c[3], i[0]); if (o) *o = nullptr; return (int32_t)0x80040154; });
   DEF("CoTaskMemAlloc", [](u64 n) -> void* { return galloc(n); });
   DEF("CoTaskMemFree", [](void* p) { gfree(p); });
   DEF("CoGetMalloc", [](u32, void** o) -> int32_t { if (o) *o = nullptr; return (int32_t)0x80004005; });

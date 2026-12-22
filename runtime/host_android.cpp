@@ -164,6 +164,9 @@ static void* gameMain(void* p) {
   return nullptr;
 }
 
+void rt_touch(int phase, int id, float x, float y);  // rt_user.cpp
+extern "C" JNIEXPORT void JNICALL Java_com_elder_durango_Runner_touch(JNIEnv*, jclass, jint phase, jint id, jfloat x, jfloat y) { rt_touch(phase, id, x, y); }
+
 extern "C" JNIEXPORT void JNICALL Java_com_elder_durango_Runner_start(JNIEnv* e, jclass, jstring game, jstring save, jstring files, jobject surface, jboolean trace, jstring hookDir, jstring driverDir, jstring driverName, jstring mode) {
   auto s = [&](jstring j) { const char* c = e->GetStringUTFChars(j, nullptr); std::string r = c; e->ReleaseStringUTFChars(j, c); return r; };
   Start* st = new Start{s(game), s(save), s(files), (bool)trace, s(mode)};

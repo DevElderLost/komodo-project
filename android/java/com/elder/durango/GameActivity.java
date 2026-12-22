@@ -6,6 +6,7 @@ import android.graphics.Typeface;
 import android.os.Bundle;
 import android.os.Handler;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.View;
@@ -52,8 +53,27 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     log.setTextSize(9);
     log.setTextColor(Color.WHITE);
     log.setBackgroundColor(0x99000000);
-    log.setTextIsSelectable(true);
     root.addView(log, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM));
+    TextView toggle = new TextView(this);
+    toggle.setText(" LOG ");
+    toggle.setTextColor(Color.WHITE);
+    toggle.setBackgroundColor(0x66000000);
+    toggle.setPadding(24, 16, 24, 16);
+    toggle.setOnClickListener(v -> log.setVisibility(log.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE));
+    root.addView(toggle, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.END));
+    log.setVisibility(View.GONE);
+    sv.setOnTouchListener((v, e) -> {
+      int a = e.getActionMasked();
+      for (int i = 0; i < e.getPointerCount(); i++) {
+        int phase;
+        if (a == MotionEvent.ACTION_MOVE) phase = 1;
+        else if (a == MotionEvent.ACTION_CANCEL) phase = 2;
+        else if (i != e.getActionIndex()) continue;
+        else phase = a == MotionEvent.ACTION_DOWN || a == MotionEvent.ACTION_POINTER_DOWN ? 0 : 2;
+        if (started) Runner.touch(phase, e.getPointerId(i), e.getX(i) / v.getWidth(), e.getY(i) / v.getHeight());
+      }
+      return true;
+    });
     setContentView(root);
     tick.run();
   }
