@@ -68,6 +68,7 @@ u64 module_base(const std::string& name) {
   for (auto& m : rt_recomp().mods) if (lowerBase(m.path) == n) return Recomp::BASE + m.rva;
   static const char* sys[] = {"kernel32.dll", "kernelbase.dll", "ntdll.dll", "user32.dll", "advapi32.dll", "gdi32.dll", "ole32.dll", "winmm.dll", "ws2_32.dll", "msvcrt.dll", "shell32.dll", "version.dll", "oleaut32.dll", "setupapi.dll", "hid.dll", "imm32.dll", "psapi.dll", "shlwapi.dll", "opengl32.dll", "winhttp.dll", "iphlpapi.dll", "dnsapi.dll", "mfplat.dll", "mfreadwrite.dll", "api-ms-win-core-synch-l1-2-0.dll", "vulkan-1.dll"};
   for (size_t i = 0; i < sizeof sys / sizeof *sys; i++) if (n == sys[i]) return 0x7ff800000000ull + 0x10000 * i;  // fake base, only used as a cookie
+  if (cfg.gles && (n == "d3d11.dll" || n == "dxgi.dll")) return 0x7ff801000000ull + (n == "dxgi.dll" ? 0x10000 : 0);  // built in, see d3d.cpp
   return 0;
 }
 u64 module_export(u64 base, const char* name) {

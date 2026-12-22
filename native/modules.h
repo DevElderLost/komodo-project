@@ -7,7 +7,7 @@
 #include <string>
 #include <vector>
 
-inline std::vector<std::string> findGameModules(const std::string& dir, std::string& report) {
+inline std::vector<std::string> findGameModules(const std::string& dir, std::string& report, bool gles = false) {
   static const char* kOrder[] = {"DurangoV2.exe", "UnityPlayer.dll", "mono.dll", "AkSoundEngine.dll", "Dwarf.dll", "DwarfUnityPlugin.dll", "EasyMovieTexture.dll", "snappy.dll", "d3d11.dll", "dxgi.dll"};
   auto low = [](std::string s) { for (auto& c : s) c = (char)tolower((unsigned char)c); return s; };
   std::map<std::string, std::string> found;
@@ -20,6 +20,7 @@ inline std::vector<std::string> findGameModules(const std::string& dir, std::str
   }
   std::vector<std::string> out;
   for (const char* w : kOrder) {
+    if (gles && (std::string(w) == "d3d11.dll" || std::string(w) == "dxgi.dll")) continue;  // DXVK is left out
     auto f = found.find(low(w));
     if (f == found.end()) { report += std::string("missing: ") + w + "\n"; continue; }
     report += "found:   " + f->second + "\n";

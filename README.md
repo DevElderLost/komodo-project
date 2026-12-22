@@ -31,6 +31,9 @@ The stock driver of an Adreno 610 (Vulkan 1.1) is refused by DXVK ("Requested fe
 the files of a Winlator driver package (`meta.json` and the `.so` it names). The app copies them to its private folder (Android only loads libraries from there) and loads them with libadrenotools.
 The log says `custom Vulkan driver ... loaded` or `FAILED, using the driver of the phone`.
 
+### OpenGL ES renderer (experimental, without DXVK)
+Put an empty file named `gles.txt` in the game folder. The game's `d3d11.dll`, `dxgi.dll` and the Turnip driver are then not used. Delete the file to go back to DXVK.
+
 ## Analyse on a PC or in Codespaces
 ```bash
 tools/analyze.sh /path/to/game /path/to/dxvk/x64

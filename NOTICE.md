@@ -16,3 +16,7 @@ This is a fan project. It is not made, approved or supported by the makers of Du
 
 `third_party/adrenotools` is [libadrenotools](https://github.com/bylaws/libadrenotools) and its `linkernsbypass` by Billy Laws (BSD 2-Clause, the licence files are in the folders).
 It loads a custom Vulkan driver (Turnip) into the app without root. The driver itself is not part of this repository.
+
+`runtime/d3d.cpp`, `d3d_draw.cpp`, `d3d_int.h`, `d3d_gl.h`, `dxbc.cpp`, `dxbc.h` and the EGL code in `gles_host.cpp` (Direct3D 11 on OpenGL ES)
+come from [aziib/runefactory3special-androidport](https://github.com/aziib/runefactory3special-androidport) (GPLv3).
+`third_party/bcdec` is [bcdec](https://github.com/iOrange/bcdec) (MIT or Unlicense, see its licence file).

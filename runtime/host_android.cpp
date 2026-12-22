@@ -21,6 +21,8 @@ extern int g_screenW, g_screenH;
 extern ptrdiff_t g_dynDelta;
 extern const char* const kDynamicNames[];
 u64 dbt_guest_of(u64 hostPc, u64* blockVa);
+void gles_names(std::vector<std::string>& dyn);
+void reg_gles();
 
 static Recomp g_rec;
 static u8* g_codeAt; static size_t g_codeLen;
@@ -97,11 +99,13 @@ static void* gameMain(void* p) {
   for (int s : {SIGSEGV, SIGBUS, SIGILL, SIGFPE}) sigaction(s, &sa, nullptr);
   cfg.gameDir = st->game; cfg.saveDir = st->save; cfg.trace = st->trace;
   rlog("Durango port (komodo), game folder %s, screen %dx%d, log file %s", st->game.c_str(), g_screenW, g_screenH, logPath.c_str());
+  cfg.gles = access((st->game + "/gles.txt").c_str(), F_OK) == 0;  // the player's switch for the OpenGL ES renderer
   std::string report;
-  auto mods = findGameModules(st->game, report);
+  auto mods = findGameModules(st->game, report, cfg.gles);
   rlog("%s", report.c_str());
   if (mods.size() < 3) { rlog("modules are missing: DurangoV2.exe, UnityPlayer.dll and mono.dll are needed"); return nullptr; }
   for (const char* const* n = kDynamicNames; *n; n++) g_rec.dyn.push_back(*n);
+  if (cfg.gles) { gles_names(g_rec.dyn); rt_extra_reg = reg_gles; }
   std::string err;
   if (!g_rec.load(mods, err)) { rlog("load failed: %s", err.c_str()); return nullptr; }
   std::string cache = st->files + "/game.cache";

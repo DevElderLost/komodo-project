@@ -193,6 +193,7 @@ void fatal(const char* f, ...) {
   fflush(stderr);
   std::_Exit(3);
 }
+void (*rt_extra_reg)() = nullptr;
 std::unordered_map<std::string, Shim>& shims() { static std::unordered_map<std::string, Shim> s; return s; }
 static std::vector<std::atomic<u32>>* g_count;
 u32 g_lastImport;
@@ -243,6 +244,7 @@ bool rt_start(Recomp& r, std::string& err) {
   dbt_init(code, code + codeLen, dynLen, r);
   g_code = code;
   reg_win(); reg_crt(); reg_shell(); reg_user(); reg_vulkan(); reg_net();
+  if (rt_extra_reg) rt_extra_reg();
   g_count = new std::vector<std::atomic<u32>>(r.imports.size());
   int missing = 0;
   for (auto& m : r.imports) {

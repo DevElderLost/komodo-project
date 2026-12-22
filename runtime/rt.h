@@ -8,13 +8,16 @@
 #include <string>
 #include <type_traits>
 #include <unordered_map>
-typedef uint8_t u8; typedef uint16_t u16; typedef uint32_t u32; typedef uint64_t u64; typedef int64_t i64;
+#include <utility>
+#include <vector>
+typedef uint8_t u8; typedef uint16_t u16; typedef uint32_t u32; typedef uint64_t u64; typedef int64_t i64; typedef int32_t i32;
 
 struct Config {
   std::string gameDir, saveDir;   // host directories
   bool trace = false;             // log the first calls of every system function
   bool strict = false;            // stop at the first import without implementation (default: log it once and return 0)
   bool verbose = false;           // list every import that has no implementation yet
+  bool gles = false;              // Direct3D 11 on OpenGL ES (d3d.cpp) in place of the game's d3d11.dll and dxgi.dll
 };
 extern Config cfg;
 
@@ -80,6 +83,9 @@ template <class R, class... A> void def(const char* n, R (*f)(A...)) {
   shims()[n] = [f](Ctx* c) { callShim(c, f, std::index_sequence_for<A...>{}); };
 }
 #define DEF(name, ...) def(name, +__VA_ARGS__)
+template <class R, class... A> Shim mk(R (*f)(A...)) { return [f](Ctx* c) { callShim(c, f, std::index_sequence_for<A...>{}); }; }
+u64 thunk_new(const std::string& label, Shim s);  // guest-callable address for a shim (OpenGL ES renderer only)
+extern void (*rt_extra_reg)();                    // set by the host: more system functions to register
 inline void raw(const char* n, Shim s) { shims()[n] = std::move(s); }
 // loaded modules by name (lower case, with extension) -> image base
 const Recomp& rt_recomp();
