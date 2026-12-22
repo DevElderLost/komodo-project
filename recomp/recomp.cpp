@@ -337,7 +337,11 @@ void Recomp::translate() {
   // dispatch stub: w17 = guest address that has no translation. The runtime translates it and returns the host address in Ctx::skip; continue there (jump, LR untouched)
   size_t dispatchStub = A.pos();
   dispatchOff = u32(A.pos() * 4);
-  A.w(PUSHFP); saveAll(); A.mov(1, 1, T1); A.mov(1, 0, CX); A.lsu(3, 0, 0, LR, CX, 0x1D0); A.lsu(3, 0, 1, T0, CX, 0x1C8); A.w(BLR | T0 << 5); loadAll();
+  // The x86 flags (NZCV) go over to the target: code translated at run time is cut at every branch, so a jcc may read the flags of a cmp
+  // in the block before it (Mono's IMT thunks: cmp; jae L ... L: jne). The C++ code of the dispatcher does not keep them.
+  A.w(PUSHFP); saveAll(); A.w(0xD53B4200u | T0); A.w(0xA9BF7FF0u);  // mrs x16, nzcv; stp x16, xzr, [sp, #-16]!
+  A.mov(1, 1, T1); A.mov(1, 0, CX); A.lsu(3, 0, 0, LR, CX, 0x1D0); A.lsu(3, 0, 1, T0, CX, 0x1C8); A.w(BLR | T0 << 5); loadAll();
+  A.w(0xA8C17FF0u); A.w(0xD51B4200u | T0);  // ldp x16, xzr, [sp], #16; msr nzcv, x16
   A.lsu(3, 0, 1, T1, CX, 0x1C0); A.w(POPFP); A.w(BR | T1 << 5);
   (void)dispatchStub;
   std::map<u32, const Hook*> hookAt;
