@@ -111,6 +111,16 @@ static u32 waitOne(Obj* o, u32 ms) {
   if (o->kind == 2) o->count--; else if (o->kind == 1 && !o->manual) o->sig = false;
   return 0;
 }
+static u32 waitMany(u32 n, u64* hs, int all, u32 ms) {
+  auto t0 = std::chrono::steady_clock::now();
+  for (;;) {
+    u32 done = 0;
+    for (u32 i = 0; i < n; i++) { Obj* o = getObj(hs[i]); if (!o) return 0xFFFFFFFFu; std::lock_guard<std::mutex> l(o->m); bool r = o->kind == 2 ? o->count > 0 : o->sig; if (r) { done++; if (!all) { if (o->kind == 2) o->count--; else if (!o->manual) o->sig = false; return i; } } }
+    if (all && done == n) { for (u32 i = 0; i < n; i++) waitOne(getObj(hs[i]), 0); return 0; }
+    if (ms != 0xFFFFFFFFu && std::chrono::steady_clock::now() - t0 >= std::chrono::milliseconds(ms)) return 0x102;
+    usleep(500);
+  }
+}
 
 // ---- critical sections and slim locks are keyed by their address
 static std::mutex g_lm;
@@ -284,7 +294,12 @@ void reg_win() {
   DEF("GetProcAddress", [](u64 h, const char* n) -> u64 {
     if ((u64)n < 0x10000) return 0;
     u64 a = module_export(h, n);
-    if (!a) rlog("GetProcAddress(%s): not found", n);
+    if (!a) {
+      // say which module was asked: the same name can exist in another one
+      std::string mod = "?";
+      for (auto& m : rt_recomp().mods) if (Recomp::BASE + m.rva == h) mod = lowerBase(m.path);
+      rlog("GetProcAddress(%s): not found in %s (handle %llx)", n, mod.c_str(), (unsigned long long)h);
+    }
     return a;
   });
   DEF("GetModuleFileNameA", [](u64 h, char* b, u32 n) -> u32 {
@@ -368,16 +383,9 @@ void reg_win() {
   DEF("ReleaseSemaphore", [](u64 h, i64 n, i64* prev) -> int { Obj* o = getObj(h); if (!o) return 0; { std::lock_guard<std::mutex> l(o->m); if (prev) *prev = o->count; o->count += n; } o->cv.notify_all(); return 1; });
   DEF("WaitForSingleObject", [](u64 h, u32 ms) -> u32 { Obj* o = getObj(h); if (!o) { self()->err = 6; return 0xFFFFFFFFu; } return waitOne(o, ms); });
   DEF("WaitForSingleObjectEx", [](u64 h, u32 ms, int) -> u32 { Obj* o = getObj(h); if (!o) { self()->err = 6; return 0xFFFFFFFFu; } return waitOne(o, ms); });
-  DEF("WaitForMultipleObjects", [](u32 n, u64* hs, int all, u32 ms) -> u32 {
-    auto t0 = std::chrono::steady_clock::now();
-    for (;;) {
-      u32 done = 0;
-      for (u32 i = 0; i < n; i++) { Obj* o = getObj(hs[i]); if (!o) return 0xFFFFFFFFu; std::lock_guard<std::mutex> l(o->m); bool r = o->kind == 2 ? o->count > 0 : o->sig; if (r) { done++; if (!all) { if (o->kind == 2) o->count--; else if (!o->manual) o->sig = false; return i; } } }
-      if (all && done == n) { for (u32 i = 0; i < n; i++) waitOne(getObj(hs[i]), 0); return 0; }
-      if (ms != 0xFFFFFFFFu && std::chrono::steady_clock::now() - t0 >= std::chrono::milliseconds(ms)) return 0x102;
-      usleep(500);
-    }
-  });
+  DEF("WaitForMultipleObjects", [](u32 n, u64* hs, int all, u32 ms) -> u32 { return waitMany(n, hs, all, ms); });
+  // APCs are not delivered, so an alertable wait is a plain wait
+  DEF("WaitForMultipleObjectsEx", [](u32 n, u64* hs, int all, u32 ms, int) -> u32 { return waitMany(n, hs, all, ms); });
   DEF("CloseHandle", [](u64 h) -> int { std::lock_guard<std::mutex> l(g_hm); return g_handles.count(h) ? 1 : 1; });
   DEF("CreateThread", [](u64, u64, u64 fn, u64 arg, u32 flags, u32* tid) -> u64 {
     Obj* o = new Obj; o->kind = 3; o->maxCount = (flags & 4) ? 1 : 0;
@@ -588,6 +596,7 @@ static void reg_win2() {
   DEF("IsValidCodePage", [](u32) -> int { return 1; });
   DEF("GetCPInfo", [](u32, u32* i) -> int { i[0] = 1; i[1] = '?'; memset(i + 2, 0, 16); return 1; });
   DEF("GetUserDefaultLCID", []() -> u32 { return 0x409; });
+  DEF("GetUserDefaultUILanguage", []() -> u16 { return 0x409; });
   DEF("GetSystemDefaultLCID", []() -> u32 { return 0x409; });
   DEF("GetUserDefaultLangID", []() -> u16 { return 0x409; });
   DEF("GetSystemDefaultLangID", []() -> u16 { return 0x409; });

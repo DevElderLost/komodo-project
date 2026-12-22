@@ -99,12 +99,15 @@ static void dumpCrash(const mcontext_t& m) {
 }
 // Says where every thread is, a few times after the start, then only the progress for ten minutes: a game that stops moving does not crash and logs nothing by itself.
 static void* watchdog(void*) {
+  u32 last = 0, still = 0;
   for (int i = 1; i <= 30; i++) {
     sleep(20);
     rlog("---- after %d s: %d frames drawn", i * 20, g_frames.load());
     u32 n;
     if (i <= 4) { rt_where(); n = dbt_report(); }
-    else n = dbt_count();
+    else if ((n = dbt_count()) != last) still = 0;
+    else if (still++ % 6 == 0) rt_where();  // nothing moves: where the threads are, again every two minutes
+    last = n;
     rlog("---- %u run-time dispatches so far", n);
   }
   return nullptr;
