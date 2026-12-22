@@ -8,6 +8,7 @@
 #include <cerrno>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <dirent.h>
 #include <fnmatch.h>
 #include <ctime>
@@ -733,6 +734,29 @@ static void reg_win2() {
   DEF("GetFileInformationByHandle", [](u64 h, u8* d) -> int { struct stat st; int fd = fdOf(h); if (fd < 0 || fstat(fd, &st)) return 0; memset(d, 0, 52); *(u32*)d = S_ISDIR(st.st_mode) ? 0x10 : 0x80; *(u64*)(d + 4) = toFiletime(st.st_ctime); *(u64*)(d + 12) = toFiletime(st.st_atime); *(u64*)(d + 20) = toFiletime(st.st_mtime); *(u32*)(d + 32) = (u32)((u64)st.st_size >> 32); *(u32*)(d + 36) = (u32)st.st_size; *(u32*)(d + 40) = 1; return 1; });
   DEF("CreateDirectoryA", [](const char* p, u64) -> int { std::string h = hostPath(p); struct stat st; if (stat(h.c_str(), &st) == 0) { self()->err = 183; return 0; } if (mkdirs(h) && errno != EEXIST) { self()->err = 3; return 0; } return 1; });
   DEF("CreateDirectoryW", [](const u16* p, u64) -> int { std::string h = hostPath(narrow(p).c_str()); struct stat st; if (stat(h.c_str(), &st) == 0) { self()->err = 183; return 0; } if (mkdirs(h) && errno != EEXIST) { self()->err = 3; return 0; } return 1; });
+  // Unity's asset cache asks for the free space before it stores a bundle: a missing answer means "no room"
+  static auto diskFree = [](const std::string& win, u64* avail, u64* total, u64* totalFree) -> int {
+    std::string h = win.empty() ? cfg.saveDir : hostPath(win.c_str());
+    struct statvfs v;
+    while (statvfs(h.c_str(), &v)) {  // a directory that does not exist yet: the volume of its parent
+      size_t k = h.find_last_of('/');
+      if (errno != ENOENT || k == std::string::npos || k == 0) { self()->err = 3; return 0; }
+      h.resize(k);
+    }
+    if (avail) *avail = (u64)v.f_bavail * v.f_frsize;
+    if (total) *total = (u64)v.f_blocks * v.f_frsize;
+    if (totalFree) *totalFree = (u64)v.f_bfree * v.f_frsize;
+    return 1;
+  };
+  DEF("GetDiskFreeSpaceExA", [](const char* p, u64* a, u64* t, u64* f) -> int { return diskFree(p ? p : "", a, t, f); });
+  DEF("GetDiskFreeSpaceExW", [](const u16* p, u64* a, u64* t, u64* f) -> int { return diskFree(p ? narrow(p) : "", a, t, f); });
+  static auto removeDir = [](const std::string& win) -> int {
+    if (rmdir(hostPath(win.c_str()).c_str()) == 0) return 1;
+    self()->err = errno == ENOTEMPTY || errno == EEXIST ? 145 : errno == ENOENT ? 2 : 5;
+    return 0;
+  };
+  DEF("RemoveDirectoryA", [](const char* p) -> int { return removeDir(p); });
+  DEF("RemoveDirectoryW", [](const u16* p) -> int { return removeDir(narrow(p)); });
   DEF("DeleteFileA", [](const char* p) -> int { return unlink(hostPath(p).c_str()) == 0; });
   DEF("DeleteFileW", [](const u16* p) -> int { return unlink(hostPath(narrow(p).c_str()).c_str()) == 0; });
   DEF("MoveFileExW", [](const u16* a, const u16* b, u32) -> int {

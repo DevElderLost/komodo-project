@@ -19,9 +19,11 @@ void host_code_rwx(u8*, size_t) {}
 void rt_exit(int c) { _exit(c); }
 void* host_vulkan_proc(const char*, u64) { return nullptr; }
 u64 host_native_window() { return 0; }
+u32 host_window_generation() { return 0; }
+u64 host_wait_window() { return 0; }
 
-static const char* kNames[] = {"CreateThread", "SuspendThread", "ResumeThread", "GetThreadContext", "Sleep", "DuplicateHandle", "GetCurrentThread", "FindFirstFileExW", "FindNextFileW", "FindClose", "WaitForSingleObject"};
-enum { CREATE, SUSPEND, RESUME, CONTEXT, SLEEP, DUP, CURRENT, FINDFIRST, FINDNEXT, FINDCLOSE, WAIT };
+static const char* kNames[] = {"CreateThread", "SuspendThread", "ResumeThread", "GetThreadContext", "Sleep", "DuplicateHandle", "GetCurrentThread", "FindFirstFileExW", "FindNextFileW", "FindClose", "WaitForSingleObject", "GetDiskFreeSpaceExA", "RemoveDirectoryW", "CreateDirectoryW"};
+enum { CREATE, SUSPEND, RESUME, CONTEXT, SLEEP, DUP, CURRENT, FINDFIRST, FINDNEXT, FINDCLOSE, WAIT, DISKFREE, RMDIR, MKDIR };
 enum : u32 { MAIN = 16, SPIN = 32, SLEEPER = 48 };
 
 static u64 api(Ctx* c, int fn, u64 a = 0, u64 b = 0, u64 d = 0, u64 e = 0, u64 f = 0, u64 g = 0) {
@@ -83,6 +85,15 @@ static void scenario(Ctx* c) {
   CHECK(api(c, FINDNEXT, h, (u64)fd) == 1); CHECK(((u16*)(fd + 44))[4] == 'b');
   CHECK(api(c, FINDNEXT, h, (u64)fd) == 0); CHECK(api(c, FINDCLOSE, h) == 1);
   puts("ok  FindFirstFileExW / FindNextFileW");
+
+  static u64 avail, total, unused;
+  static const char* missing = "C:\\not\\made\\yet";
+  CHECK(api(c, DISKFREE, (u64)missing, (u64)&avail, (u64)&total, (u64)&unused) == 1);
+  CHECK(avail > 0 && avail <= total);
+  static const u16* dir = (const u16*)u"Z:\\sus_dir";
+  api(c, MKDIR, (u64)dir);
+  CHECK(api(c, RMDIR, (u64)dir) == 1); CHECK(api(c, RMDIR, (u64)dir) == 0);
+  puts("ok  GetDiskFreeSpaceExA / RemoveDirectoryW");
 }
 
 void host_run(Ctx* c, u64 va, const void*, int) {
