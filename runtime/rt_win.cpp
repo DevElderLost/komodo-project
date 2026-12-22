@@ -161,7 +161,16 @@ static void* threadMain(void* p) {
   return nullptr;
 }
 static std::atomic<u32> g_tlsNext{0}, g_flsNext{0};
-static thread_local u64 t_tls[1088], t_fls[4096];
+static thread_local u64 t_fls[4096];
+// TLS slots live in the TEB, where Windows has them: Mono's JIT code reads them with gs:[...] instead of calling TlsGetValue.
+// Slots 0..63 are at TEB+0x1480, slots 64..1087 in an array whose address is at TEB+0x1780.
+static u64* tlsSlot(u32 i) {
+  u8* teb = self()->teb;
+  if (i < 64) return (u64*)(teb + 0x1480) + i;
+  u64*& more = *(u64**)(teb + 0x1780);
+  if (!more) { more = (u64*)galloc(1024 * 8); memset(more, 0, 1024 * 8); }
+  return more + (i - 64);
+}
 static std::map<u32, u64> g_flsCb;
 
 static u64 nowFiletime() {
@@ -306,8 +315,8 @@ void reg_win() {
   // ---- thread local storage
   DEF("TlsAlloc", []() -> u32 { u32 i = g_tlsNext++; return i < 1088 ? i : 0xFFFFFFFFu; });
   DEF("TlsFree", [](u32) -> int { return 1; });
-  DEF("TlsGetValue", [](u32 i) -> u64 { self()->err = 0; return i < 1088 ? t_tls[i] : 0; });
-  DEF("TlsSetValue", [](u32 i, u64 v) -> int { if (i >= 1088) return 0; t_tls[i] = v; return 1; });
+  DEF("TlsGetValue", [](u32 i) -> u64 { self()->err = 0; return i < 1088 ? *tlsSlot(i) : 0; });
+  DEF("TlsSetValue", [](u32 i, u64 v) -> int { if (i >= 1088) return 0; *tlsSlot(i) = v; return 1; });
   DEF("FlsAlloc", [](u64 cb) -> u32 { u32 i = g_flsNext++; if (i >= 4096) return 0xFFFFFFFFu; g_flsCb[i] = cb; return i; });
   DEF("FlsFree", [](u32) -> int { return 1; });
   DEF("FlsGetValue", [](u32 i) -> u64 { self()->err = 0; return i < 4096 ? t_fls[i] : 0; });
