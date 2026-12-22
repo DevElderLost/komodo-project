@@ -52,9 +52,24 @@ Emit::EA Emit::norm(int b, int64_t d, int sz, bool plain) {
 }
 Emit::EA Emit::ea(const Op& o, int sz, bool plain) {
   auto& m = o.mem;
-  if (x->i.address_width != 64 || m.segment == ZYDIS_REGISTER_FS) { fail(); return {T0, 0, -1, 0}; }
+  if (m.segment == ZYDIS_REGISTER_FS) { fail(); return {T0, 0, -1, 0}; }
   int64_t d = m.disp.value;
   int s = m.scale == 8 ? 3 : m.scale == 4 ? 2 : m.scale == 2 ? 1 : 0;
+  if (x->i.address_width != 64) {  // 67h prefix: base + index * scale + disp wraps at 32 bits and is zero extended
+    if (x->i.address_width != 32 || m.base == ZYDIS_REGISTER_EIP) { fail(); return {T0, 0, -1, 0}; }
+    int b = m.base != ZYDIS_REGISTER_NONE ? gpr(m.base).id : -1;
+    if (m.index != ZYDIS_REGISTER_NONE) {
+      int ix = gpr(m.index).id;
+      if (b >= 0) a.addsub(0, 0, 0, T0, b, ix, 0, s); else a.lsl(0, T0, ix, s);
+    } else if (b >= 0) a.mov(0, T0, b);
+    else a.movi(0, T0, 0);
+    if (d) { addc(T0, T0, d); a.mov(0, T0, T0); }
+    if (m.segment == ZYDIS_REGISTER_GS) {  // the segment base is added after the wrap, in 64 bits
+      a.lsu(3, 0, 1, T1, CX, 0x180);
+      a.addsub(1, 0, 0, T0, T0, T1);
+    }
+    return {T0, 0, -1, 0};
+  }
   if (m.segment == ZYDIS_REGISTER_GS) {
     a.lsu(3, 0, 1, T0, CX, 0x180);
     if (m.base != ZYDIS_REGISTER_NONE) a.addsub(1, 0, 0, T0, T0, gpr(m.base).id);
