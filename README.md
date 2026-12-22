@@ -26,6 +26,11 @@ The app has a button **Jalankan game (uji)**. It starts the translated game on a
 The log is written to `run.log` **in the game folder** (reachable from any file manager on Android 11 and later) and its end is shown on the screen; send a screenshot of it or the whole file.
 The first start translates for about 15 seconds and stores `game.cache`. Needs the game folder with `DurangoV2_Data` (data files, `Managed/`) and `d3d11.dll` and `dxgi.dll` of DXVK x64 next to the exe.
 
+### Vulkan driver (needed on Adreno)
+The stock driver of an Adreno 610 (Vulkan 1.1) is refused by DXVK ("Requested feature level not supported"). Put a **Turnip** driver in the folder `turnip` inside the game folder:
+the files of a Winlator driver package (`meta.json` and the `.so` it names). The app copies them to its private folder (Android only loads libraries from there) and loads them with libadrenotools.
+The log says `custom Vulkan driver ... loaded` or `FAILED, using the driver of the phone`.
+
 ## Analyse on a PC or in Codespaces
 ```bash
 tools/analyze.sh /path/to/game /path/to/dxvk/x64

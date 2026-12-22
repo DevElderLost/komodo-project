@@ -4,6 +4,7 @@
 #include <android/log.h>
 #include <android/native_window.h>
 #include <android/native_window_jni.h>
+#include <adrenotools/driver.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <jni.h>
@@ -26,6 +27,7 @@ static u8* g_codeAt; static size_t g_codeLen;
 static ANativeWindow* g_window;
 static void* g_vk;
 static FILE* g_logFile;
+static std::string g_hookDir, g_driverDir, g_driverName;  // a custom Vulkan driver (Turnip), see GameActivity
 
 static void sink(const char* s) { if (g_logFile) { fputs(s, g_logFile); fputc('\n', g_logFile); fflush(g_logFile); } }
 
@@ -54,6 +56,10 @@ void host_run(Ctx* c, u64, const void* code, int) { ((void (*)(Ctx*, const void*
 void rt_exit(int c) { rlog("the game ended with code %d", c); fflush(stderr); _exit(c); }
 
 void* host_vulkan_proc(const char* name, u64 instance) {
+  if (!g_vk && !g_driverName.empty()) {
+    g_vk = adrenotools_open_libvulkan(RTLD_NOW, ADRENOTOOLS_DRIVER_CUSTOM, nullptr, g_hookDir.c_str(), g_driverDir.c_str(), g_driverName.c_str(), nullptr, nullptr);
+    rlog("custom Vulkan driver %s%s: %s", g_driverDir.c_str(), g_driverName.c_str(), g_vk ? "loaded" : "FAILED, using the driver of the phone");
+  }
   if (!g_vk) { g_vk = dlopen("libvulkan.so", RTLD_NOW); if (!g_vk) { rlog("libvulkan.so: %s", dlerror()); return nullptr; } }
   typedef void* (*Gipa)(u64, const char*);
   static Gipa gipa = (Gipa)dlsym(g_vk, "vkGetInstanceProcAddr");
@@ -109,9 +115,10 @@ static void* gameMain(void* p) {
   return nullptr;
 }
 
-extern "C" JNIEXPORT void JNICALL Java_com_elder_durango_Runner_start(JNIEnv* e, jclass, jstring game, jstring save, jstring files, jobject surface, jboolean trace) {
+extern "C" JNIEXPORT void JNICALL Java_com_elder_durango_Runner_start(JNIEnv* e, jclass, jstring game, jstring save, jstring files, jobject surface, jboolean trace, jstring hookDir, jstring driverDir, jstring driverName) {
   auto s = [&](jstring j) { const char* c = e->GetStringUTFChars(j, nullptr); std::string r = c; e->ReleaseStringUTFChars(j, c); return r; };
   Start* st = new Start{s(game), s(save), s(files), (bool)trace};
+  g_hookDir = s(hookDir); g_driverDir = s(driverDir); g_driverName = s(driverName);
   g_window = ANativeWindow_fromSurface(e, surface);
   if (g_window) { g_screenW = ANativeWindow_getWidth(g_window); g_screenH = ANativeWindow_getHeight(g_window); }
   pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, 64u << 20);

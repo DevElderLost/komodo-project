@@ -13,3 +13,6 @@ This is a fan project. It is not made, approved or supported by the makers of Du
 
 `runtime/rt_core.cpp` and `runtime/rt.h` also come from aziib's repository (GPLv3): the guest memory layout, thread state, the host call dispatcher and the
 `DEF` helpers. The Windows and C library functions in `runtime/rt_win.cpp`, `rt_crt.cpp`, `rt_shell.cpp` and the emulation of `cpuid`/`pushfq`/`popfq` are new.
+
+`third_party/adrenotools` is [libadrenotools](https://github.com/bylaws/libadrenotools) and its `linkernsbypass` by Billy Laws (BSD 2-Clause, the licence files are in the folders).
+It loads a custom Vulkan driver (Turnip) into the app without root. The driver itself is not part of this repository.

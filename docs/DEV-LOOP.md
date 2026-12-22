@@ -37,3 +37,7 @@ Everything starts, Mono and Unity run, DXVK creates Vulkan instances on the phon
 Then Unity checks the Windows version (`VerifyVersionInfoW`, was missing) and shows a dialog (`DialogBoxParamW`), exit code 1.
 Added after that: the version check, the output of the game to stdout/stderr in the log (`[out]`/`[err]`), threads that start suspended, Winsock on BSD sockets (`rt_net.cpp`),
 the three `vk*DebugReport*` names. DXVK writes `DurangoV2_d3d11.log` and `DurangoV2_dxgi.log` into the game folder, Unity writes `DurangoV2_Data/output_log.txt`: send them with `run.log`.
+
+### Second phone run
+`run_1.log`: DXVK 1.10.3 runs and prints its own log; the Adreno 610 stock driver (Vulkan 1.1.128, driver 512.615.98) does not support the feature levels
+(`D3D11CoreCreateDevice: Requested feature level not supported`, 11_1 down to 10_0), Unity shows a dialog and ends. Next step: a custom Turnip driver through libadrenotools (update 9).

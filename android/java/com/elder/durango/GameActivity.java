@@ -13,6 +13,10 @@ import android.view.WindowManager;
 import android.widget.FrameLayout;
 import android.widget.TextView;
 import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.io.RandomAccessFile;
 
 /** Runs the game on a surface and shows the end of run.log (in the game folder) on top of it. The log is what we need from a test. */
@@ -67,8 +71,46 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     File files = getExternalFilesDir(null) != null ? getExternalFilesDir(null) : getFilesDir();
     File save = new File(files, "save");
     save.mkdirs();
-    Runner.start(dir, save.getAbsolutePath(), files.getAbsolutePath(), h.getSurface(), trace);
+    String driverName = installDriver(dir);
+    String driverDir = new File(getFilesDir(), "driver").getAbsolutePath() + "/";
+    Runner.start(dir, save.getAbsolutePath(), files.getAbsolutePath(), h.getSurface(), trace, getApplicationInfo().nativeLibraryDir, driverDir, driverName);
   }
+  /**
+   * A custom Vulkan driver (Turnip) is put in the folder "turnip" inside the game folder: the files of a Winlator driver package (meta.json and the .so).
+   * Android only loads libraries from the private folder of the app, so they are copied there. Returns the file name of the driver, or "" for none.
+   */
+  private String installDriver(String gameDir) {
+    try {
+      File src = new File(gameDir, "turnip");
+      File[] list = src.listFiles();
+      if (list == null) return "";
+      File dst = new File(getFilesDir(), "driver");
+      dst.mkdirs();
+      String name = "";
+      for (File f : list) {
+        if (!f.isFile()) continue;
+        File d = new File(dst, f.getName());
+        if (!d.exists() || d.length() != f.length() || d.lastModified() < f.lastModified()) {
+          try (InputStream in = new FileInputStream(f); OutputStream out = new FileOutputStream(d)) {
+            byte[] buf = new byte[1 << 16]; int n;
+            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+          }
+        }
+        if (f.getName().endsWith(".so") && name.isEmpty()) name = f.getName();
+      }
+      File meta = new File(src, "meta.json");
+      if (meta.exists()) {  // "libraryName" says which file is the driver
+        try (InputStream in = new FileInputStream(meta)) {
+          byte[] b = new byte[(int) meta.length()]; int off = 0, n;
+          while (off < b.length && (n = in.read(b, off, b.length - off)) > 0) off += n;
+          java.util.regex.Matcher m = java.util.regex.Pattern.compile("\"libraryName\"\\s*:\\s*\"([^\"]+)\"").matcher(new String(b));
+          if (m.find() && new File(dst, m.group(1)).exists()) name = m.group(1);
+        }
+      }
+      return name;
+    } catch (Exception e) { return ""; }
+  }
+
   @Override public void surfaceChanged(SurfaceHolder h, int f, int w, int hh) {}
   @Override public void surfaceDestroyed(SurfaceHolder h) {}
 }

@@ -20,8 +20,16 @@ javac -encoding UTF-8 -nowarn -source 11 -target 11 -classpath "$J" -d $B/classe
 java -cp "$BT/lib/d8.jar" com.android.tools.r8.D8 --release --min-api 29 --lib "$J" --output $B/dex $B/classes.jar
 STRIP=$NDK/toolchains/llvm/prebuilt/$HOST/bin/llvm-strip$X
 "$STRIP" -o $B/lib/arm64-v8a/libdurango_native.so build/android/libdurango_native.so
+# the hooks of libadrenotools must sit in the library folder of the app (they are loaded from there)
+LIBS="lib/arm64-v8a/libdurango_native.so"
+for h in libhook_impl.so libmain_hook.so libfile_redirect_hook.so libgsl_alloc_hook.so; do
+  f=$(find build/android -name "$h" | head -1)
+  [ -n "$f" ] || { echo "Missing $h"; exit 1; }
+  "$STRIP" -o $B/lib/arm64-v8a/$h "$f"; LIBS="$LIBS lib/arm64-v8a/$h"
+done
 cp $B/base.apk $B/u.apk
-(cd $B && jar uf u.apk -C dex classes.dex lib/arm64-v8a/libdurango_native.so)
+JARGS=""; for l in $LIBS; do JARGS="$JARGS -C . $l"; done
+(cd $B && jar uf u.apk -C dex classes.dex $JARGS)
 "$BT/zipalign$X" -f -p 4 $B/u.apk $B/a.apk
 # A debug key is committed on purpose, so that every build (CI or local) installs over the previous one. Never use it for anything else.
 K=android/debug.keystore
