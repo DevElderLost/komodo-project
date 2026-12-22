@@ -58,6 +58,7 @@ bool Recomp::load(const std::vector<std::string>& paths, std::string& err) {
       if ((u64)va + n > m.size || (u64)ro + n > d.size()) { err = "bad section in " + p; return false; }
       if (n) memcpy(&image[at + va], &d[ro], n);
       if (!memcmp(&d[s], ".text", 6)) { m.textLo = at + va; m.textHi = at + va + vs; }
+      else if (rdv<u32>(d, s + 36) & 0x20000000u) m.more.push_back({at + va, at + va + vs});  // IMAGE_SCN_MEM_EXECUTE
     }
     auto dir = [&](int i) { return rdv<u32>(d, opt + 112 + 8 * i); };
     auto dsz = [&](int i) { return rdv<u32>(d, opt + 116 + 8 * i); };
@@ -138,8 +139,10 @@ bool Recomp::load(const std::vector<std::string>& paths, std::string& err) {
 }
 
 void Recomp::translate() {
-  auto inText = [&](u64 r) { for (auto& m : mods) if (r >= m.textLo && r < m.textHi) return true; return false; };
-  const size_t N = mods.back().textHi + 16;
+  auto inText = [&](u64 r) { for (auto& m : mods) if (r < SPAN && m.codeEnd((u32)r)) return true; return false; };
+  size_t N = 0;
+  for (auto& m : mods) { N = std::max<size_t>(N, m.textHi); for (auto& s : m.more) N = std::max<size_t>(N, s.second); }
+  N += 16;
   struct Fn { u32 b, e; };
   struct Node { u32 rva, next, target; bool term, jcc, call; };
   std::vector<int32_t> at(N, -1);
@@ -202,7 +205,7 @@ void Recomp::translate() {
     st.tables++;
     u32 lo, hi;
     fnRange(lo, hi);
-    for (u32 q = t; q + 4 <= m.textHi; q += 4) {
+    for (u32 q = t, end = m.codeEnd(t); q + 4 <= end; q += 4) {
       if (q != t && seen[q]) break;
       u32 e = m.rva + rdv<u32>(image, q);
       if (e < lo || e >= hi || (e >= t && e <= q) || !decode(&image[e], 15, y)) break;
@@ -224,7 +227,7 @@ void Recomp::translate() {
       hist[hn++ & 15] = r;
       u32 nx = r + x.i.length;
       const Module* m = nullptr;
-      for (auto& q : mods) if (r >= q.textLo && r < q.textHi) m = &q;
+      for (auto& q : mods) if (q.codeEnd(r)) m = &q;
       for (int k = 0; k < x.i.operand_count_visible; k++) {
         auto& o = x.o[k];
         if (o.type == ZYDIS_OPERAND_TYPE_MEMORY && o.mem.base == ZYDIS_REGISTER_RIP && x.i.mnemonic == ZYDIS_MNEMONIC_LEA) {
@@ -455,8 +458,15 @@ void Recomp::translate() {
     int j = idx(f.rva);
     auto al = alt.find(f.rva);
     if (al != alt.end() && f.kind == KInt) { A.patch(f.at, al->second); continue; }
-    if (j < 0) { st.missing["(branch to undecoded)"]++; A.patch(f.at, trapStub); }
-    else A.patch(f.at, off[j]);
+    if (j >= 0) { A.patch(f.at, off[j]); continue; }
+    st.missing["(branch to undecoded)"]++;
+    size_t to = trapStub;
+    if ((A.c[f.at] & 0x7C000000u) == 0x14000000u) {  // B / BL: they reach a stub that names the target for the crash report
+      to = A.pos();
+      A.movi(1, T1, f.rva); A.addsub(1, 0, 0, T1, IB, T1);
+      A.patch(A.b(), trapStub);
+    }
+    A.patch(f.at, to);
   }
   for (size_t i = 0; i < n; i++) if (!bad[i] && !tblData[nd[i].rva]) map.push_back({nd[i].rva, off[i] * 4});
   for (size_t i = 0; i < imports.size(); i++) map.push_back({imports[i].thunkRva, u32(thunk[i] * 4)});

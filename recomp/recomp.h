@@ -24,7 +24,14 @@ struct Ctx {
   uint32_t fpTop, fsw;   // x87 stack top and condition bits
 };
 struct Import { std::string dll, name; uint32_t thunkRva; bool data; };
-struct Module { std::string path; uint32_t rva, size, entry, textLo, textHi, pdata, npdata, tls; };
+struct Module { std::string path; uint32_t rva, size, entry, textLo, textHi, pdata, npdata, tls;
+  std::vector<std::pair<uint32_t, uint32_t>> more;  // executable sections besides .text (mono.dll has "text" with its pow)
+  uint32_t codeEnd(uint32_t r) const {  // end of the code section that holds r, 0 if r is not in one
+    if (r >= textLo && r < textHi) return textHi;
+    for (auto& s : more) if (r >= s.first && r < s.second) return s.second;
+    return 0;
+  }
+};
 // Asks the runtime (hostcall with index 0x10000 + id) before the instruction at rva, while its switch in Ctx::hookOn is set
 struct Hook { uint32_t rva, skipTo, id; };
 struct Stats { size_t insns = 0, unhandled = 0, tables = 0, tableTargets = 0, kindConflicts = 0; std::map<std::string, int> missing; };

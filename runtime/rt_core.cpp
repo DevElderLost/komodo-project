@@ -182,6 +182,7 @@ static void dumpState(Ctx* c) {
   char b[1024]; int k = 0;
   for (int i = 0; i < 16; i++) k += snprintf(b + k, sizeof b - k, "%s=%llx ", n[i], (unsigned long long)c->gpr[i]);
   rlog("%s", b);
+  for (auto& m : R->mods) rlog("module %x-%x %s", m.rva, m.rva + m.size, m.path.substr(m.path.find_last_of("/\\") + 1).c_str());
   u64 top = (u64)self()->stack + (2 << 20);
   k = snprintf(b, sizeof b, "possible callers:");
   int cnt = 0;
@@ -231,6 +232,18 @@ u64 rt_static_target(u64 va) { u64 o = va - Recomp::BASE; return o < Recomp::SPA
 extern "C" void rt_trap(Ctx* c, u64 va) {
   u64 o = rva(va);
   if (o < Recomp::THUNKS) { u8* p = (u8*)va; fatal("translated code stopped at %llx (bytes %02x %02x %02x %02x)", (unsigned long long)o, p[0], p[1], p[2], p[3]); }
+  // Who jumped there: for a call the guest return address is on top of the stack, and the bytes before it show the instruction.
+  if (greadable(c->gpr[4])) {
+    const u64* sp = (const u64*)c->gpr[4];
+    u64 ret = sp[0] - Recomp::BASE;
+    if (ret > 16 && ret < Recomp::THUNKS) {
+      const u8* p = (const u8*)sp[0] - 16;
+      char h[64]; for (int i = 0; i < 16; i++) snprintf(h + 3 * i, 4, "%02x ", p[i]);
+      rlog("return address %llx, bytes before it: %s", (unsigned long long)ret, h);
+      if (p[10] == 0xFF && p[11] == 0x15) { int32_t d; memcpy(&d, p + 12, 4); rlog("it called through the pointer at %llx", (unsigned long long)(ret + d)); }
+    }
+    for (int i = 0; i < 32 && greadable((u64)(sp + i)); i += 4) rlog("stack+%02x: %llx %llx %llx %llx", i * 8, (unsigned long long)sp[i], (unsigned long long)sp[i + 1], (unsigned long long)sp[i + 2], (unsigned long long)sp[i + 3]);
+  }
   fatal("jump to bad address %llx", (unsigned long long)va);
 }
 

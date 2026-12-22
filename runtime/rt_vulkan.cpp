@@ -10,19 +10,31 @@
 void* host_vulkan_proc(const char* name, u64 instance);  // host: the function from libvulkan.so, or null
 u64 host_native_window();                                // host: ANativeWindow*, or 0
 
-static u64 g_instance;
+static u64 g_instance, g_device;
+static thread_local const char* t_vkCall;  // the Vulkan function this thread is in, for crash reports
+const char* rt_vulkan_call() { return t_vkCall; }
+static std::mutex g_fnMutex;
+static std::unordered_map<std::string, void*> g_fnCache;
 typedef u64 (*Fn12)(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64);
 static const int32_t VK_ERROR_INIT = -3;
 
+// Device functions come from vkGetDeviceProcAddr: the pointer that Android's loader hands out through the instance can end in a
+// call to address 0 for extension functions. A missing EXT / KHR name falls back to the core name (same arguments).
+static void* lookup(const std::string& name) {
+  typedef void* (*Gdpa)(u64, const char*);
+  Gdpa gdpa = g_device ? (Gdpa)host_vulkan_proc("vkGetDeviceProcAddr", g_instance) : nullptr;
+  void* f = gdpa ? gdpa(g_device, name.c_str()) : nullptr;
+  return f ? f : host_vulkan_proc(name.c_str(), g_instance);
+}
 static void* hostFn(const char* name) {
-  static std::mutex m;
-  static std::unordered_map<std::string, void*> cache;
-  std::lock_guard<std::mutex> l(m);
-  auto it = cache.find(name);
-  if (it != cache.end() && (it->second || !g_instance)) return it->second;
-  void* f = host_vulkan_proc(name, g_instance);
-  if (!f && cfg.trace) rlog("vulkan: the phone has no %s", name);
-  cache[name] = f;
+  std::lock_guard<std::mutex> l(g_fnMutex);
+  auto it = g_fnCache.find(name);
+  if (it != g_fnCache.end() && (it->second || !g_instance)) return it->second;
+  std::string n = name;
+  void* f = lookup(n);
+  if (!f && n.size() > 3 && (!n.compare(n.size() - 3, 3, "EXT") || !n.compare(n.size() - 3, 3, "KHR"))) f = lookup(n.substr(0, n.size() - 3));
+  if (!f && g_instance) rlog("vulkan: the phone has no %s", name);
+  g_fnCache[n] = f;
   return f;
 }
 static void forward(Ctx* c, const char* name) {
@@ -30,7 +42,9 @@ static void forward(Ctx* c, const char* name) {
   if (!f) { c->gpr[0] = (u32)VK_ERROR_INIT; return; }
   u64 a[12];
   for (int i = 0; i < 12; i++) a[i] = getArg<u64>(c, i);
+  t_vkCall = name;
   c->gpr[0] = ((Fn12)f)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11]);
+  t_vkCall = nullptr;
 }
 static u64 thunkOf(const char* name) {
   static std::unordered_map<std::string, u32> dyn;
@@ -140,6 +154,11 @@ void reg_vulkan() {
     int32_t r = (int32_t)((u64(*)(u64, u64, u64, u64))f)(getArg<u64>(c, 0), (u64)ci, getArg<u64>(c, 2), getArg<u64>(c, 3));
     for (u32* v : off) *v = 1;
     rlog("vulkan: vkCreateDevice returned %d", r);
+    if (r == 0) {
+      std::lock_guard<std::mutex> l(g_fnMutex);
+      g_device = *getArg<u64*>(c, 3);
+      g_fnCache.clear();
+    }
     c->gpr[0] = (u32)r;
   });
   // DXVK 2.x writes its whole log through this Wine function when GetProcAddress finds it

@@ -77,7 +77,9 @@ static u32 guestOf(u64 pc) {
   for (auto& m : g_rec.map) if (m.second <= off && m.second >= best && m.first < Recomp::THUNKS) { best = m.second; va = m.first; }
   return va;
 }
+const char* rt_vulkan_call();  // rt_vulkan.cpp
 static void onSignal(int s, siginfo_t* i, void* u) {
+  if (const char* n = rt_vulkan_call()) rlog("crash inside the Vulkan function %s", n);
   auto& m = ((ucontext_t*)u)->uc_mcontext;
   u32 g = guestOf(m.pc);
   u64 bv = 0;
