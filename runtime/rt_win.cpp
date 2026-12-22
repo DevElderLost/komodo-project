@@ -733,7 +733,18 @@ static void reg_win2() {
   DEF("CreateDirectoryW", [](const u16* p, u64) -> int { std::string h = hostPath(narrow(p).c_str()); struct stat st; if (stat(h.c_str(), &st) == 0) { self()->err = 183; return 0; } if (mkdirs(h) && errno != EEXIST) { self()->err = 3; return 0; } return 1; });
   DEF("DeleteFileA", [](const char* p) -> int { return unlink(hostPath(p).c_str()) == 0; });
   DEF("DeleteFileW", [](const u16* p) -> int { return unlink(hostPath(narrow(p).c_str()).c_str()) == 0; });
-  DEF("MoveFileExW", [](const u16* a, const u16* b, u32) -> int { return rename(hostPath(narrow(a).c_str()).c_str(), hostPath(narrow(b).c_str()).c_str()) == 0; });
+  DEF("MoveFileExW", [](const u16* a, const u16* b, u32) -> int {
+    if (b && rename(hostPath(narrow(a).c_str()).c_str(), hostPath(narrow(b).c_str()).c_str()) == 0) return 1;
+    self()->err = 2; return 0;
+  });
+  DEF("ReplaceFileW", [](const u16* dst, const u16* src, const u16* backup, u32, void*, void*) -> int {
+    std::string d = hostPath(narrow(dst).c_str()), s = hostPath(narrow(src).c_str());
+    if (access(s.c_str(), F_OK) || access(d.c_str(), F_OK)) { self()->err = 2; return 0; }
+    if (backup && rename(d.c_str(), hostPath(narrow(backup).c_str()).c_str())) { self()->err = 5; return 0; }
+    if (rename(s.c_str(), d.c_str())) { self()->err = 5; return 0; }
+    return 1;
+  });
+  DEF("SetFileAttributesW", [](const u16*, u32) -> int { return 1; });
   // directory search. WIN32_FIND_DATAW: attributes 0, times 4/12/20, size 28/32, name 44 (260 chars), 592 bytes
   static std::mutex findM; static std::map<u64, std::pair<std::vector<std::string>, size_t>> finds; static u64 findNext = 0x70000000;
   static auto fill = [](const std::string& path, u8* d) {

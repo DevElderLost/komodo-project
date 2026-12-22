@@ -8,7 +8,7 @@
 #include <vector>
 
 inline std::vector<std::string> findGameModules(const std::string& dir, std::string& report, bool gles = false) {
-  static const char* kOrder[] = {"DurangoV2.exe", "UnityPlayer.dll", "mono.dll", "AkSoundEngine.dll", "Dwarf.dll", "DwarfUnityPlugin.dll", "EasyMovieTexture.dll", "snappy.dll", "d3d11.dll", "dxgi.dll"};
+  static const char* kOrder[] = {"DurangoV2.exe", "UnityPlayer.dll", "mono.dll", "MonoPosixHelper.dll", "AkSoundEngine.dll", "Dwarf.dll", "DwarfUnityPlugin.dll", "EasyMovieTexture.dll", "snappy.dll", "d3d11.dll", "dxgi.dll"};
   auto low = [](std::string s) { for (auto& c : s) c = (char)tolower((unsigned char)c); return s; };
   std::map<std::string, std::string> found;
   std::error_code ec;
