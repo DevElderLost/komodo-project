@@ -176,6 +176,41 @@ void dbt_history() {
   }
 }
 
+// Asks Mono itself which C# method an address of JIT code belongs to. Runs guest code from the crash handler,
+// so it comes last: everything else is already in the log if this fails.
+void dbt_names(u64 guestSp) {
+  typedef unsigned long long U;
+  u64 mono = module_base("mono.dll");
+  u64 pmip = mono ? module_export(mono, "mono_pmip") : 0;
+  if (!pmip) { rlog("method names: mono_pmip not found"); return; }
+  std::vector<u64> at;
+  auto add = [&](u64 va) {
+    for (u64 v : at) if (v == va) return;
+    if (at.size() < 80) at.push_back(va);
+  };
+  u32 end = g_seenPos.load(), begin = end > kSeen ? end - kSeen : 0;
+  for (u32 i = end; i > begin; i--) { u64 va = g_seen[(i - 1) % kSeen].va; if (g_blocks.count(va)) add(va); }
+  // return addresses into JIT code that are still on the guest stack
+  std::vector<u64> rets;
+  if (greadable(guestSp) && greadable(guestSp + 1023))
+    for (int i = 0; i < 128; i++) {
+      u64 v = ((const u64*)guestSp)[i];
+      for (u64 b : at) if (v > b - 0x2000 && v < b + 0x2000) { rets.push_back(v); break; }
+    }
+  for (u64 v : rets) add(v);
+  self()->ctx->gpr[4] = guestSp;  // the nested call takes its stack below the one that crashed
+  for (u64 va : at) {
+    const char* s = (const char*)guest_call(pmip, {va});
+    rlog("name %llx: %s", (U)va, s ? s : "(unknown)");
+  }
+  // the code in front of each return address shows the call that was made
+  for (u64 v : rets) {
+    std::string h; char t[4];
+    for (int k = -48; k < 0; k++) { snprintf(t, sizeof t, "%02x", ((const u8*)v)[k]); h += t; }
+    rlog("call before %llx: %s", (U)v, h.c_str());
+  }
+}
+
 u64 rt_static_target(u64 va);
 extern "C" void rt_dispatch(Ctx* c, u64 va) {
   HostScope host(&self()->park);  // declared before the lock: a suspended thread never waits while holding it
