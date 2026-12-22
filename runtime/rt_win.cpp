@@ -1,5 +1,7 @@
 // The Windows functions that the game and its libraries import. Filled in as the game asks for them (see tools/dev.sh).
 #include "rt.h"
+#include "rt_share.h"
+#include <set>
 #include <sys/random.h>
 #include <algorithm>
 #include <atomic>
@@ -101,6 +103,8 @@ struct Obj {
   u32 exitCode = 0;
   int fd = -1;
   Thread* th = nullptr;  // kind 3, once the thread runs
+  share::Key key; unsigned access = 0, mode = 0;  // kind 4, what this handle holds
+  const char* path = "";  // kind 4, for the log
 };
 static std::mutex g_hm;
 static std::map<u64, Obj*> g_handles;
@@ -409,7 +413,20 @@ void reg_win() {
   DEF("WaitForMultipleObjects", [](u32 n, u64* hs, int all, u32 ms) -> u32 { return waitMany(n, hs, all, ms); });
   // APCs are not delivered, so an alertable wait is a plain wait
   DEF("WaitForMultipleObjectsEx", [](u32 n, u64* hs, int all, u32 ms, int) -> u32 { return waitMany(n, hs, all, ms); });
-  DEF("CloseHandle", [](u64 h) -> int { std::lock_guard<std::mutex> l(g_hm); return g_handles.count(h) ? 1 : 1; });
+  // Files and mappings are closed. Events, threads and the rest stay: another thread may still be waiting on them.
+  DEF("CloseHandle", [](u64 h) -> int {
+    Obj* o;
+    {
+      std::lock_guard<std::mutex> l(g_hm);
+      auto it = g_handles.find(h);
+      if (it == g_handles.end() || (it->second->kind != 4 && it->second->kind != 5)) return 1;
+      o = it->second; g_handles.erase(it);
+    }
+    if (o->kind == 4) { std::lock_guard<std::mutex> l(share::g_m); share::remove(o->key, o->access, o->mode); }
+    if (o->fd >= 0) close(o->fd);
+    delete o;
+    return 1;
+  });
   DEF("CreateThread", [](u64, u64, u64 fn, u64 arg, u32 flags, u32* tid) -> u64 {
     Obj* o = new Obj; o->kind = 3; o->maxCount = (flags & 4) ? 1 : 0;
     ThreadStart* t = new ThreadStart{fn, arg, o};
@@ -430,6 +447,7 @@ void reg_win() {
 // ---- second batch: exceptions, environment, strings, files, more synchronisation
 static int fdOf(u64 h) { if (h == 0x10) return 0; if (h == 0x14) return 1; if (h == 0x18) return 2; Obj* o = getObj(h); return o && o->kind == 4 ? o->fd : -1; }
 // A file operation that fails is silent in the game (Unity only says "failed to retrieve data"), so the log names it.
+static const char* pathOf(u64 h) { Obj* o = getObj(h); return o && o->kind == 4 ? o->path : ""; }
 static void fileFail(const char* op, const std::string& host) {
   int e = errno;
   static std::atomic<int> n{0};
@@ -438,24 +456,21 @@ static void fileFail(const char* op, const std::string& host) {
 }
 static u32 winError(int e) { return e == ENOENT ? 2 : e == EEXIST ? 183 : e == ENOTEMPTY ? 145 : e == EACCES || e == EPERM || e == EISDIR ? 5 : e == ENOSPC ? 112 : 3; }
 // The last file reads. A size that is far too large usually comes out of a file, so this is printed when the heap cannot serve it.
-struct ReadNote { int fd; long long at; u32 asked; long got; unsigned char head[16]; };
+struct ReadNote { const char* path; long long at; u32 asked; long got; unsigned char head[16]; };
 static ReadNote g_reads[24];
 static std::atomic<unsigned> g_readCount{0};
-static void noteRead(int fd, long long at, u32 asked, long got, const void* b) {
+static void noteRead(const char* path, long long at, u32 asked, long got, const void* b) {
   ReadNote& r = g_reads[g_readCount++ % 24];
-  r = {fd, at, asked, got, {0}};
+  r = {path, at, asked, got, {0}};
   if (got > 0) memcpy(r.head, b, got < 16 ? got : 16);
 }
 static void dumpReads() {
   unsigned end = g_readCount, start = end > 24 ? end - 24 : 0;
   for (unsigned i = start; i < end; i++) {
     ReadNote& r = g_reads[i % 24];
-    char link[64], path[512], hex[40] = {0};
-    snprintf(link, sizeof link, "/proc/self/fd/%d", r.fd);  // still open: CloseHandle does not close files
-    ssize_t n = readlink(link, path, sizeof path - 1);
-    path[n > 0 ? n : 0] = 0;
+    char hex[40] = {0};
     for (int k = 0; k < 16; k++) snprintf(hex + 2 * k, 3, "%02x", r.head[k]);
-    rlog("read: %s at %lld, asked %u, got %ld, starts %s", path, r.at, r.asked, r.got, hex);
+    rlog("read: %s at %lld, asked %u, got %ld, starts %s", r.path, r.at, r.asked, r.got, hex);
   }
 }
 // What Unity does inside its asset cache, in order: a bundle that does not load from there was lost on one of these steps.
@@ -465,7 +480,7 @@ static void cacheTrace(const char* op, const std::string& host, int result) {
   size_t k = host.find("/Roaming/Unity/");
   if (n++ < 500) rlog("cache: %s %d %s", op, result, host.c_str() + k + 15);
 }
-static u64 openFile(const std::string& p, u32 access, u32 share, u32 disp) {
+static u64 openFile(const std::string& p, u32 access, u32 sharing, u32 disp) {
   // write access is also GENERIC_ALL, FILE_WRITE_DATA and FILE_APPEND_DATA, not only GENERIC_WRITE
   bool wr = access & 0x50000006, rd = access & 0x90000001;
   int fl = wr ? (rd ? O_RDWR : O_WRONLY) : O_RDONLY;
@@ -473,13 +488,28 @@ static u64 openFile(const std::string& p, u32 access, u32 share, u32 disp) {
   switch (disp) { case 1: fl |= O_CREAT | O_EXCL; break; case 2: fl |= O_CREAT | O_TRUNC; break; case 3: break; case 4: fl |= O_CREAT; break; case 5: fl |= O_TRUNC; break; }
   std::string hp = hostPath(p.c_str());
   if (fl & O_CREAT) { size_t k = hp.find_last_of('/'); if (k != std::string::npos) { std::string d = hp.substr(0, k); for (size_t i = 1; i < d.size(); i++) if (d[i] == '/') mkdir(d.substr(0, i).c_str(), 0755); mkdir(d.c_str(), 0755); } }
-  int fd = open(hp.c_str(), fl, 0644);
   struct stat st;
+  unsigned want = share::accessOf(access);
+  bool cache = hp.find("/Roaming/Unity/") != std::string::npos;  // share modes are enforced only here
+  std::unique_lock<std::mutex> sl(share::g_m);
+  // checked before open(), so that a refused CREATE_ALWAYS does not truncate the file first
+  if (cache && disp != 1 && stat(hp.c_str(), &st) == 0 && !S_ISDIR(st.st_mode) && share::conflicts({st.st_dev, st.st_ino}, want, sharing)) {
+    self()->err = 32;  // ERROR_SHARING_VIOLATION
+    cacheTrace("sharing violation", hp, 0);
+    return ~0ull;
+  }
+  int fd = open(hp.c_str(), fl, 0644);
   if (fd < 0 && errno == EISDIR && disp == 3) fd = open(hp.c_str(), O_RDONLY);  // a handle to a directory
   if (wr || disp != 3) cacheTrace("open for write", hp, fd >= 0);
   if (fd < 0 && (errno != ENOENT || wr) && !(stat(hp.c_str(), &st) == 0 && disp == 1)) fileFail("open", hp);
   if (fd < 0) { self()->err = errno == ENOENT ? 2 : errno == EEXIST ? 80 : errno == EACCES ? 5 : 3; if (cfg.trace) rlog("open failed: %s", hp.c_str()); return ~0ull; }
   Obj* o = new Obj; o->kind = 4; o->fd = fd;
+  static std::set<std::string> names;  // guarded by sl
+  o->path = names.insert(hp).first->c_str();
+  if (cache && fstat(fd, &st) == 0 && !S_ISDIR(st.st_mode)) {
+    o->key = {st.st_dev, st.st_ino}; o->access = want; o->mode = sharing;
+    share::add(o->key, want, sharing);
+  }
   return newHandle(o);
 }
 static bool isRoot(const std::string& p) { return p.empty() || p == "\\" || p == "/" || (p.size() >= 2 && p.size() <= 3 && p[1] == ':' && (p.size() == 2 || p[2] == '\\' || p[2] == '/')); }
@@ -585,7 +615,7 @@ static void reg_win2() {
   DEF("SetConsoleMode", [](u64, u32) -> int { return 1; });
   // file mappings: Mono reads its assemblies through them
   auto mkMap = [](u64 hf, u64, u32, u32 hi, u32 lo, const void*) -> u64 {
-    Obj* o = new Obj; o->kind = 5; o->fd = hf == ~0ull ? -1 : fdOf(hf); o->count = (long)(((u64)hi << 32) | lo); return newHandle(o);
+    Obj* o = new Obj; o->kind = 5; o->fd = hf == ~0ull ? -1 : dup(fdOf(hf)); o->count = (long)(((u64)hi << 32) | lo); return newHandle(o);
   };
   DEF("CreateFileMappingW", +mkMap);
   DEF("CreateFileMappingA", +mkMap);
@@ -634,11 +664,17 @@ static void reg_win2() {
   DEF("SetThreadErrorMode", [](u32, u32*) -> int { return 1; });
   DEF("OutputDebugStringA", [](const char* s) { if (cfg.trace) rlog("debug: %s", s); });
   DEF("OutputDebugStringW", [](const u16* s) { if (cfg.trace) rlog("debug: %s", narrow(s).c_str()); });
-  DEF("DuplicateHandle", [](u64, u64 h, u64, u64* out, u32, int, u32) -> int { if (h == ~1ull) {
+  DEF("DuplicateHandle", [](u64, u64 h, u64, u64* out, u32, int, u32 opt) -> int { if (h == ~1ull) {
       Thread* t = self();
       if (!t->obj) { Obj* o = new Obj; o->kind = 3; o->th = t; t->obj = o; }
       h = newHandle((Obj*)t->obj);
-    } else if (h == ~0ull) { Obj* o = new Obj; o->kind = 3; h = newHandle(o); } if (out) *out = h; return 1; });
+    } else if (h == ~0ull) { Obj* o = new Obj; o->kind = 3; h = newHandle(o); }
+    else if (Obj* f = getObj(h); f && !(opt & 1) && (f->kind == 4 || f->kind == 5)) {  // 1: DUPLICATE_CLOSE_SOURCE, keep the handle
+      Obj* o = new Obj; o->kind = f->kind; o->count = f->count; o->fd = f->fd < 0 ? -1 : dup(f->fd);
+      o->key = f->key; o->access = f->access; o->mode = f->mode; o->path = f->path;
+      if (o->kind == 4) { std::lock_guard<std::mutex> l(share::g_m); share::add(o->key, o->access, o->mode); }
+      h = newHandle(o);
+    } if (out) *out = h; return 1; });
   // process and environment
   static const char kCmd[] = "DurangoV2.exe";
   DEF("GetCommandLineA", []() -> const char* { return gstr(kCmd); });
@@ -756,7 +792,7 @@ static void reg_win2() {
     long long pos = ov ? (long long)at : (long long)lseek(fd, 0, SEEK_CUR);
     ssize_t r = ov ? pread(fd, b, n, at) : read(fd, b, n);
     if (r < 0 && ov && errno == ESPIPE) r = read(fd, b, n);
-    noteRead(fd, pos, n, (long)r, b);
+    noteRead(pathOf(h), pos, n, (long)r, b);
     if (r < 0) { self()->err = 5; return 0; }
     if (got) *got = (u32)r;
     if (!ov) return 1;
@@ -821,6 +857,7 @@ static void reg_win2() {
   DEF("RemoveDirectoryA", [](const char* p) -> int { return removeDir(p); });
   DEF("RemoveDirectoryW", [](const u16* p) -> int { return removeDir(narrow(p)); });
   static auto removeFile = [](const std::string& h) -> int {
+    if (share::busy(h.c_str())) { cacheTrace("delete refused, in use", h, 0); self()->err = 32; return 0; }
     if (unlink(h.c_str()) == 0) { cacheTrace("delete", h, 1); return 1; }
     if (errno != ENOENT) fileFail("delete", h);
     self()->err = winError(errno);
@@ -831,6 +868,7 @@ static void reg_win2() {
   DEF("MoveFileExW", [](const u16* a, const u16* b, u32) -> int {
     if (!b) { self()->err = 2; return 0; }
     std::string from = hostPath(narrow(a).c_str()), to = hostPath(narrow(b).c_str());
+    if (share::busy(from.c_str()) || share::busy(to.c_str())) { cacheTrace("rename refused, in use", from, 0); self()->err = 32; return 0; }
     if (rename(from.c_str(), to.c_str()) == 0) { cacheTrace("rename from", from, 1); cacheTrace("rename to", to, 1); return 1; }
     cacheTrace("rename failed, to", to, 0);
     if (from.empty()) rlog("cache: rename with an empty source");
