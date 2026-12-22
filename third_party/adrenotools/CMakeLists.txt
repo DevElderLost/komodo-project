@@ -10,9 +10,8 @@ set(GEN_INSTALL_TARGET OFF CACHE BOOL "")
 
 add_subdirectory(lib/linkernsbypass)
 
-set(LIB_SOURCES src/bcenabler.cpp
-                src/driver.cpp
-                include/adrenotools/bcenabler.h
+# bcenabler.cpp is left out: it needs gen/bcenabler_patch.h (not in this repo) and nothing here calls it
+set(LIB_SOURCES src/driver.cpp
                 include/adrenotools/driver.h
                 include/adrenotools/priv.h)
 
