@@ -4,6 +4,7 @@
 #include <android/log.h>
 #include <android/native_window.h>
 #include <android/native_window_jni.h>
+#include <atomic>
 #include <adrenotools/driver.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -22,6 +23,9 @@ extern ptrdiff_t g_dynDelta;
 extern const char* const kDynamicNames[];
 u64 dbt_guest_of(u64 hostPc, u64* blockVa);
 void dbt_history();
+u32 dbt_report();
+void rt_where();
+extern std::atomic<int> g_frames;
 void dbt_names(u64 guestSp, u64 obj);
 void gles_names(std::vector<std::string>& dyn);
 void reg_gles();
@@ -92,6 +96,17 @@ static void dumpCrash(const mcontext_t& m) {
     for (int k = 0; k < 16; k += 4) rlog("stack+%x: %llx %llx %llx %llx", k * 8, (unsigned long long)((u64*)sp)[k], (unsigned long long)((u64*)sp)[k + 1], (unsigned long long)((u64*)sp)[k + 2], (unsigned long long)((u64*)sp)[k + 3]);
   dbt_names(sp, m.regs[1]);  // rcx: the object of the method that crashed
 }
+// Says where every thread is, a few times after the start: a game that stops moving does not crash and logs nothing by itself.
+static void* watchdog(void*) {
+  for (int i = 1; i <= 4; i++) {
+    sleep(20);
+    rlog("---- after %d s: %d frames drawn", i * 20, g_frames.load());
+    rt_where();
+    u32 n = dbt_report();
+    rlog("---- %u run-time dispatches so far", n);
+  }
+  return nullptr;
+}
 static void onSignal(int s, siginfo_t* i, void* u) {
   static volatile sig_atomic_t entered = 0;
   if (entered++) _exit(139);  // a fault while reporting
@@ -138,6 +153,8 @@ static void* gameMain(void* p) {
   }
   // x86 instructions without a translation; the game stops when it reaches one of them
   for (auto& m : g_rec.st.missing) rlog("translation: not supported: %s (%d)", m.first.c_str(), (int)m.second);
+  pthread_t dog;
+  if (!pthread_create(&dog, nullptr, watchdog, nullptr)) pthread_detach(dog);
   if (!rt_start(g_rec, err)) rlog("start failed: %s", err.c_str());
   return nullptr;
 }

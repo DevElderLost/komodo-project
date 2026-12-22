@@ -177,6 +177,13 @@ void dbt_history() {
 }
 
 u64 rt_static_target(u64 va);
+// for the watchdog: unlike the crash handler it runs beside the game, so the block table needs the lock
+u32 dbt_report() {
+  std::lock_guard<std::mutex> l(g_dm);
+  dbt_history();
+  return g_seenPos.load();
+}
+
 // Asks Mono itself which C# method an address of JIT code belongs to. Runs guest code from the crash handler,
 // so it comes last: everything else is already in the log if this fails.
 void dbt_names(u64 guestSp, u64 obj) {

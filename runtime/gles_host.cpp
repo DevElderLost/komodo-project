@@ -1,5 +1,6 @@
 // Android side of the OpenGL ES renderer (the DXVK-free path): EGL window, and guest-callable addresses for the COM methods.
 // The EGL part comes from aziib/runefactory3special-androidport (GPLv3), android/host_android.cpp.
+#include <atomic>
 #include "rt.h"
 #include "d3d_gl.h"
 #include <EGL/egl.h>
@@ -57,8 +58,8 @@ void glh_size(int& w, int& h) {
   eglQuerySurface(g_dpy, g_surf, EGL_WIDTH, &x); eglQuerySurface(g_dpy, g_surf, EGL_HEIGHT, &y);
   w = x; h = y;
 }
+std::atomic<int> g_frames{0};  // shown by the watchdog
 void glh_swap() {
-  static int frames;
   if (!eglSwapBuffers(g_dpy, g_surf)) { static int k; if (k++ < 5) rlog("swap failed: %x", eglGetError()); }
-  else if (++frames == 1) rlog("first frame");
+  else if (++g_frames == 1) rlog("first frame");
 }

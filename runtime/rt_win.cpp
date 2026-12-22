@@ -245,6 +245,8 @@ void reg_win() {
   DEF("DebugBreak", []() {});
   DEF("SwitchToThread", []() -> int { sched_yield(); return 1; });
   DEF("Sleep", [](u32 ms) { if (ms) usleep(ms * 1000u); else sched_yield(); });
+  // no APCs are queued here, so an alertable sleep only sleeps
+  DEF("SleepEx", [](u32 ms, int) -> u32 { if (ms == 0xFFFFFFFFu) for (;;) sleep(1000); if (ms) usleep((u64)ms * 1000); else sched_yield(); return 0; });
   DEF("IsProcessorFeaturePresent", [](u32 f) -> int { return f == 6 || f == 10 || f == 7 || f == 23; });  // SSE, SSE2, 3DNow(no), FP; nothing newer
   DEF("GetSystemInfo", [](u8* s) {
     memset(s, 0, 48);
@@ -645,7 +647,29 @@ static void reg_win2() {
   // files
   DEF("CreateFileA", [](const char* p, u32 a, u32 s, u64, u32 d, u32, u64) -> u64 { return openFile(p, a, s, d); });
   DEF("CreateFileW", [](const u16* p, u32 a, u32 s, u64, u32 d, u32, u64) -> u64 { return openFile(narrow(p), a, s, d); });
-  DEF("ReadFile", [](u64 h, void* b, u32 n, u32* got, u64) -> int { int fd = fdOf(h); if (fd < 0) { self()->err = 6; return 0; } ssize_t r = read(fd, b, n); if (r < 0) { self()->err = 5; return 0; } if (got) *got = (u32)r; return 1; });
+  // With an OVERLAPPED the transfer happens at its offset. It is done at once, so the structure is completed before returning.
+  // OVERLAPPED: Internal (status), InternalHigh (bytes), Offset, OffsetHigh, hEvent
+  DEF("ReadFile", [](u64 h, void* b, u32 n, u32* got, u8* ov) -> int {
+    int fd = fdOf(h);
+    if (fd < 0) { self()->err = 6; return 0; }
+    off_t at = ov ? (off_t)(*(u32*)(ov + 16) | (u64)*(u32*)(ov + 20) << 32) : 0;
+    ssize_t r = ov ? pread(fd, b, n, at) : read(fd, b, n);
+    if (r < 0 && ov && errno == ESPIPE) r = read(fd, b, n);
+    if (r < 0) { self()->err = 5; return 0; }
+    if (got) *got = (u32)r;
+    if (!ov) return 1;
+    lseek(fd, at + r, SEEK_SET);
+    bool eof = r == 0 && n != 0;
+    *(u64*)ov = eof ? 0xC0000011u : 0; *(u64*)(ov + 8) = (u64)r;
+    if (Obj* o = getObj(*(u64*)(ov + 24) & ~1ull)) { std::lock_guard<std::mutex> l(o->m); o->sig = true; o->cv.notify_all(); }
+    if (eof) { self()->err = 38; return 0; }
+    return 1;
+  });
+  DEF("GetOverlappedResult", [](u64, const u8* ov, u32* n, int) -> int {
+    if (n) *n = (u32)*(const u64*)(ov + 8);
+    if (*(const u64*)ov == 0xC0000011u) { self()->err = 38; return 0; }
+    return 1;
+  });
   DEF("WriteFile", [](u64 h, const void* b, u32 n, u32* put, u64) -> int { if (h == 0x14 || h == 0x18) { rt_guest_out(h == 0x18 ? 2 : 1, (const char*)b, n); if (put) *put = n; return 1; } int fd = fdOf(h); if (fd < 0) { self()->err = 6; return 0; } ssize_t r = write(fd, b, n); if (r < 0) { self()->err = 5; return 0; } if (put) *put = (u32)r; return 1; });
   DEF("FlushFileBuffers", [](u64) -> int { return 1; });
   DEF("SetFilePointerEx", [](u64 h, i64 off, i64* np, u32 how) -> int { int fd = fdOf(h); if (fd < 0) return 0; off_t r = lseek(fd, off, how == 0 ? SEEK_SET : how == 1 ? SEEK_CUR : SEEK_END); if (r < 0) return 0; if (np) *np = r; return 1; });
