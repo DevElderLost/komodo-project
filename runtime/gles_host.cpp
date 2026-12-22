@@ -9,7 +9,7 @@ u64 host_native_window();
 void reg_d3d();
 
 // komodo makes thunks only for names known before the game is loaded, so a pool of "d3d#N" names is reserved for the vtables
-static const int SLOTS = 700;
+static const int SLOTS = 2048;  // every slot() call in d3d.cpp takes one, also when it replaces a default
 static Shim g_slot[SLOTS];
 static u64 g_addr[SLOTS];
 static int g_used;

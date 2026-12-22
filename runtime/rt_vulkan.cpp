@@ -65,6 +65,22 @@ static void logExtensionFeatures(const u8* features2) {
     }
 }
 
+// DXVK refuses every feature level without multiViewport and geometryStreams; Turnip on Adreno 610 has neither. DXVK is told that
+// they exist and they are taken out again before the driver sees them. A game that draws to several viewports at once or uses
+// stream output to another stream than 0 will not be right.
+static bool g_fakeViewport, g_fakeStreams;
+static void offerViewport(u32* f) {
+  if (!f[18]) { if (!g_fakeViewport) rlog("vulkan: multiViewport is faked for DXVK"); g_fakeViewport = true; f[18] = 1; }
+}
+static u8* findStruct(const void* head, u32 sType) {
+  for (u8* p = *(u8**)((const u8*)head + 8); p; p = *(u8**)(p + 8)) if (*(u32*)p == sType) return p;
+  return nullptr;
+}
+static void offerStreams(u8* features2) {
+  u8* x = findStruct(features2, 1000028000u);  // transform feedback: transformFeedback, geometryStreams
+  if (x && ((u32*)(x + 16))[0] && !((u32*)(x + 16))[1]) { if (!g_fakeStreams) rlog("vulkan: geometryStreams is faked for DXVK"); g_fakeStreams = true; ((u32*)(x + 16))[1] = 1; }
+}
+
 void reg_vulkan() {
   // every name DXVK uses: forwarded as it is, the special ones below replace their entry
   extern const char* const kVulkanNames[];
@@ -83,6 +99,7 @@ void reg_vulkan() {
     u32* out = getArg<u32*>(c, 1);
     ((void (*)(u64, u32*))f)(getArg<u64>(c, 0), out);
     logMissingFeatures(out);
+    offerViewport(out);
   });
   for (const char* name : {"vkGetPhysicalDeviceFeatures2", "vkGetPhysicalDeviceFeatures2KHR"})
     raw(name, [name](Ctx* c) {
@@ -92,6 +109,8 @@ void reg_vulkan() {
       ((void (*)(u64, u8*))f)(getArg<u64>(c, 0), out);
       logMissingFeatures((const u32*)(out + 16));
       logExtensionFeatures(out);
+      offerViewport((u32*)(out + 16));
+      offerStreams(out);
     });
   raw("vkEnumerateDeviceExtensionProperties", [](Ctx* c) {
     void* f = hostFn("vkEnumerateDeviceExtensionProperties");
@@ -100,6 +119,22 @@ void reg_vulkan() {
     int32_t r = (int32_t)((u64(*)(u64, u64, u64, u64))f)(getArg<u64>(c, 0), getArg<u64>(c, 1), (u64)count, (u64)props);
     static bool done;
     if (props && !done) { done = true; for (u32 i = 0; i < *count; i++) rlog("vulkan: device extension %s", props + 260 * i); }
+    c->gpr[0] = (u32)r;
+  });
+  raw("vkCreateDevice", [](Ctx* c) {
+    void* f = hostFn("vkCreateDevice");
+    if (!f) { c->gpr[0] = (u32)VK_ERROR_INIT; return; }
+    u8* ci = getArg<u8*>(c, 1);
+    std::vector<u32*> off;  // switched off for the call, then put back: the structures belong to DXVK
+    auto drop = [&](u32* v) { if (*v) { *v = 0; off.push_back(v); } };
+    if (g_fakeViewport) {
+      if (u32* core = *(u32**)(ci + 64)) drop(core + 18);
+      if (u8* f2 = findStruct(ci, 1000059000u)) drop((u32*)(f2 + 16) + 18);
+    }
+    if (g_fakeStreams) if (u8* x = findStruct(ci, 1000028000u)) drop((u32*)(x + 16) + 1);
+    int32_t r = (int32_t)((u64(*)(u64, u64, u64, u64))f)(getArg<u64>(c, 0), (u64)ci, getArg<u64>(c, 2), getArg<u64>(c, 3));
+    for (u32* v : off) *v = 1;
+    rlog("vulkan: vkCreateDevice returned %d", r);
     c->gpr[0] = (u32)r;
   });
   // DXVK 2.x writes its whole log through this Wine function when GetProcAddress finds it
