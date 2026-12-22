@@ -9,6 +9,7 @@
 #include <android/log.h>
 #endif
 Config cfg;
+extern "C" void rt_x87(Ctx* c, u32 op, u64 addr);  // rt_emu.cpp
 static std::recursive_mutex g_logm;
 // what the game writes to its standard output and error ends up in the log (the phone has no console)
 void rt_guest_out(int fd, const char* p, size_t n) {
@@ -143,7 +144,7 @@ Thread* self() {
   park_attach(&t->park, c->gpr);
   c->teb = (u64)t->teb;
   c->imageBase = Recomp::BASE; c->codeBase = (u64)g_code; c->table = (u64)g_table;
-  c->hostcall = g_hostcallAddr; c->trap = g_trapAddr; c->dispatch = (u64)rt_dispatch; c->hookOn = (u64)g_noHooks; c->skip = 0;
+  c->hostcall = g_hostcallAddr; c->trap = g_trapAddr; c->dispatch = (u64)rt_dispatch; c->x87 = (u64)rt_x87; c->hookOn = (u64)g_noHooks; c->skip = 0;
   c->gpr[4] = (u64)t->stack + SS - 0x100;
   static std::atomic<bool> first{true};
   tlsCallbacks(first.exchange(false) ? 1 : 2);

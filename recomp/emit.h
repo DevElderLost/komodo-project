@@ -85,6 +85,7 @@ struct Emit {
   void cmpxchg16b();
   void strop();
   void strcmp_();
+  void x87();
 
   // vector
   int vs(const Op& o, int sz, int tmp) { if (isv(o)) return vec(o); ls(sz, 1, 1, tmp, ea(o, sz)); return tmp; }

@@ -140,6 +140,45 @@ int Emit::rmwLoad(const Op& o, int bits, int tmp) {
   return tmp;
 }
 
+// ---- x87
+// The work is done in C (rt_x87): save the guest registers, call, load them again (fnstsw writes ax).
+void Emit::x87() {
+  auto& i = x->i;
+  if (i.mnemonic == ZYDIS_MNEMONIC_FWAIT) return;
+  if (i.opcode < 0xD8 || i.opcode > 0xDF || i.opcode_map != ZYDIS_OPCODE_MAP_DEFAULT) { fail(); return; }
+  int mod = i.raw.modrm.mod, reg = i.raw.modrm.reg, rm = i.raw.modrm.rm, k = i.opcode - 0xD8;
+  bool known;
+  if (mod != 3) {  // bit n: the memory form with /n is done
+    static const uint8_t mem[8] = {0xF3, 0x0D, 0x00, 0x03, 0xF3, 0x8F, 0x00, 0x23};
+    known = mem[k] >> reg & 1;
+  } else {
+    int m = 0xC0 | reg << 3 | rm;
+    if (k == 0 || k == 4 || k == 6) known = reg != 2 && reg != 3;
+    else if (k == 1) known = reg <= 1 || m == 0xD0 || m == 0xE0 || m == 0xE1 || (m >= 0xE8 && m <= 0xEE) || (m >= 0xF0 && m <= 0xF3) || m == 0xF5 || m == 0xF8 || m >= 0xFA;
+    else if (k == 5) known = reg == 0 || reg == 2 || reg == 3;
+    else known = k == 7 && m == 0xE0;
+  }
+  if (!known) { fail(); return; }
+  uint32_t op = uint32_t(i.opcode) << 8 | (mod == 3 ? 0xC0 | reg << 3 | rm : reg << 3);
+  if (mod != 3) {
+    int n = 0;
+    while (n < i.operand_count && !ismem(x->o[n])) n++;
+    if (n == i.operand_count) { fail(); return; }
+    EA e = ea(x->o[n], 0, true);
+    a.mov(1, T1, e.base);
+  } else a.movi(1, T1, 0);
+  a.mov(1, S0, LR);
+  for (int r = 0; r < 16; r += 2) { a.stpx(r, r + 1, CX, r * 8); a.stpq(r, r + 1, CX, 0x80 + r * 16); }
+  a.mov(1, 2, T1);
+  a.movi(0, 1, op);
+  a.mov(1, 0, CX);
+  a.lsu(3, 0, 1, T0, CX, 0x1D8);
+  a.w(0xD63F0000u | T0 << 5);  // blr
+  for (int r = 0; r < 16; r += 2) { a.stpq(r, r + 1, CX, 0x80 + r * 16, 1); a.stpx(r, r + 1, CX, r * 8, 1); }
+  a.mov(1, LR, S0);
+  a.clob = true;  // the C function does not keep NZCV
+}
+
 // ---- flags
 void Emit::setNZ(int r, int bits) {  // CF=0, OF=0
   outKind = KInt;
@@ -760,7 +799,8 @@ bool Emit::go() {
         if (b < 32) a.bfi(1, g, S1, 0, b);
         break;
       }
-      vecinsn();
+      if (x->i.meta.isa_ext == ZYDIS_ISA_EXT_X87) x87();
+      else vecinsn();
     }
   }
   return ok;

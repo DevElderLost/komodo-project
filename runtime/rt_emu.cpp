@@ -1,5 +1,6 @@
 // Instructions the translator hands to the runtime. Registers are in Ctx (gpr[0..15] = rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8..r15).
 #include "rt.h"
+#include <cmath>
 #include <cstring>
 
 static thread_local u64 t_idBit;  // the ID flag of EFLAGS: a program toggles it to find out whether cpuid exists
@@ -22,6 +23,78 @@ static void cpuid(Ctx* c) {
     default: break;
   }
   c->gpr[0] = a; c->gpr[3] = b; c->gpr[1] = cx; c->gpr[2] = d;
+}
+// One x87 instruction. op = opcode << 8 | modrm (register forms) or opcode << 8 | reg << 3 (memory forms).
+// The precision is double and the rounding mode is always to nearest.
+extern "C" void rt_x87(Ctx* c, u32 op, u64 addr) {
+  auto st = [c](int i) -> double& { return c->st[(c->fpTop + i) & 7]; };
+  auto push = [&](double v) { c->fpTop = (c->fpTop - 1) & 7; st(0) = v; };
+  auto pop = [c] { c->fpTop = (c->fpTop + 1) & 7; };
+  auto load = [addr](auto v) { memcpy(&v, (const void*)addr, sizeof v); return v; };
+  auto store = [addr](auto v) { memcpy((void*)addr, &v, sizeof v); };
+  // group: 0 add, 1 mul, 4 a - b, 5 b - a, 6 a / b, 7 b / a
+  auto calc = [](int g, double a, double b) { return g == 0 ? a + b : g == 1 ? a * b : g == 4 ? a - b : g == 5 ? b - a : g == 6 ? a / b : b / a; };
+  auto toInt = [](double v, auto lowest) { double lim = -(double)lowest; return v >= -lim && v < lim ? (decltype(lowest))v : lowest; };
+  u32 opc = op >> 8, m = op & 0xff, g = (m >> 3) & 7, i = m & 7;
+  if (m < 0xC0) {
+    switch (opc << 4 | g) {
+      case 0xD90: push(load(0.0f)); break;
+      case 0xD92: store((float)st(0)); break;
+      case 0xD93: store((float)st(0)); pop(); break;
+      case 0xDD0: push(load(0.0)); break;
+      case 0xDD2: store(st(0)); break;
+      case 0xDD3: store(st(0)); pop(); break;
+      case 0xDD7: store((uint16_t)(c->fsw | c->fpTop << 11)); break;
+      case 0xDB0: push(load(int32_t())); break;
+      case 0xDF0: push(load(int16_t())); break;
+      case 0xDF5: push((double)load(int64_t())); break;
+      case 0xDB1: store(toInt(st(0), INT32_MIN)); pop(); break;
+      case 0xDD1: store(toInt(st(0), INT64_MIN)); pop(); break;
+      case 0xDF1: store(toInt(st(0), (int16_t)INT16_MIN)); pop(); break;
+      default:
+        if (opc == 0xD8 || opc == 0xDC) {
+          double v = opc == 0xD8 ? load(0.0f) : load(0.0);
+          if (g == 2 || g == 3) fatal("x87 compare is not supported");
+          st(0) = calc(g, st(0), v);
+        } else fatal("x87 instruction %x", op);
+    }
+    return;
+  }
+  if (opc == 0xD8) { st(0) = calc(g, st(0), st(i)); return; }
+  if (opc == 0xDC || opc == 0xDE) {  // the destination is st(i); here /4 is b - a and /5 is a - b
+    st(i) = calc(g >= 4 ? g ^ 1 : g, st(i), st(0));
+    if (opc == 0xDE) pop();
+    return;
+  }
+  if (opc == 0xDD) { if (g >= 2) st(i) = st(0); if (g == 3) pop(); return; }  // ffree, fst, fstp
+  if (opc == 0xDF) { c->gpr[0] = (c->gpr[0] & ~0xffffull) | (uint16_t)(c->fsw | c->fpTop << 11); return; }  // fnstsw ax
+  if (g == 0) { double v = st(i); push(v); return; }
+  if (g == 1) { double v = st(0); st(0) = st(i); st(i) = v; return; }
+  switch (m) {
+    case 0xD0: break;
+    case 0xE0: st(0) = -st(0); break;
+    case 0xE1: st(0) = fabs(st(0)); break;
+    case 0xE8: push(1.0); break;
+    case 0xE9: push(log2(10.0)); break;
+    case 0xEA: push(log2(M_E)); break;
+    case 0xEB: push(M_PI); break;
+    case 0xEC: push(log10(2.0)); break;
+    case 0xED: push(M_LN2); break;
+    case 0xEE: push(0.0); break;
+    case 0xF0: st(0) = expm1(st(0) * M_LN2); break;
+    case 0xF1: st(1) = st(1) * log2(st(0)); pop(); break;
+    case 0xF2: st(0) = tan(st(0)); push(1.0); c->fsw = 0; break;
+    case 0xF3: st(1) = atan2(st(1), st(0)); pop(); break;
+    case 0xF5: st(0) = remainder(st(0), st(1)); c->fsw = 0; break;  // C2 = 0: the reduction is complete
+    case 0xF8: st(0) = fmod(st(0), st(1)); c->fsw = 0; break;
+    case 0xFA: st(0) = sqrt(st(0)); break;
+    case 0xFB: { double v = st(0); st(0) = sin(v); push(cos(v)); c->fsw = 0; break; }
+    case 0xFC: st(0) = nearbyint(st(0)); break;
+    case 0xFD: st(0) = st(0) * exp2(trunc(st(1))); break;
+    case 0xFE: st(0) = sin(st(0)); c->fsw = 0; break;
+    case 0xFF: st(0) = cos(st(0)); c->fsw = 0; break;
+    default: fatal("x87 instruction %x", op);
+  }
 }
 void rt_emulate(Ctx* c, u32 id) {
   switch (id) {

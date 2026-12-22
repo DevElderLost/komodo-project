@@ -19,6 +19,9 @@ struct Ctx {
   uint64_t skip;         // 0x1C0 set by a hook: go on at Hook::skipTo; set by dispatch: the host address to continue at
   uint64_t dispatch;     // 0x1C8 void(*)(Ctx*, uint64_t guestAddress): translate code that was not known before, set skip
   uint64_t lr;           // 0x1D0 the host return address at the time of the dispatch (debugging)
+  uint64_t x87;          // 0x1D8 void(*)(Ctx*, uint32_t opcode << 8 | modrm, uint64_t address)
+  double st[8];          // x87 registers, kept with double precision
+  uint32_t fpTop, fsw;   // x87 stack top and condition bits
 };
 struct Import { std::string dll, name; uint32_t thunkRva; bool data; };
 struct Module { std::string path; uint32_t rva, size, entry, textLo, textHi, pdata, npdata, tls; };

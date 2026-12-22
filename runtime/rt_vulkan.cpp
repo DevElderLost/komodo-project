@@ -92,7 +92,12 @@ void reg_vulkan() {
     if (!t && n) rlog("vulkan: DXVK asked for %s, which has no thunk", n);
     c->gpr[0] = t;
   });
-  raw("vkGetDeviceProcAddr", [](Ctx* c) { const char* n = getArg<const char*>(c, 1); c->gpr[0] = n ? thunkOf(n) : 0; });
+  raw("vkGetDeviceProcAddr", [](Ctx* c) {
+    const char* n = getArg<const char*>(c, 1);
+    u64 t = n ? thunkOf(n) : 0;
+    if (!t && n) rlog("vulkan: DXVK asked for %s, which has no thunk", n);
+    c->gpr[0] = t;
+  });
   raw("vkGetPhysicalDeviceFeatures", [](Ctx* c) {
     void* f = hostFn("vkGetPhysicalDeviceFeatures");
     if (!f) return;
