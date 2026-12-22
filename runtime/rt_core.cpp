@@ -58,6 +58,7 @@ static u8* g_cur; static u8* g_end;
 static std::mutex g_heap;
 static std::vector<void*> g_free[200];
 struct Hdr { u64 size; u32 cls; u32 magic; };
+void (*rt_on_oom)() = nullptr;  // says what led to an impossible request (set by rt_win.cpp)
 static int clsOf(size_t n, size_t& sz) {
   if (n <= 64) { int c = (int)((n + 15) / 16); sz = c * 16; return c; }
   int b = 6; while ((size_t(2) << b) < n) b++;   // 2^b < n <= 2^(b+1)
@@ -78,6 +79,7 @@ void* galloc(size_t n, size_t align) {
   std::lock_guard<std::mutex> l(g_heap);
   if (!g_cur) { g_cur = (u8*)host_reserve(ARENA, ARENA_SIZE); g_end = g_cur + ARENA_SIZE; }
   if (!g_free[c].empty()) { void* p = g_free[c].back(); g_free[c].pop_back(); ((Hdr*)p)[-1].size = n; return p; }
+  if (g_cur + sz + 16 > g_end && rt_on_oom) rt_on_oom();
   if (g_cur + sz + 16 > g_end) fatal("guest heap exhausted (%zu bytes requested)", n);
   Hdr* h = (Hdr*)g_cur;
   h->size = n; h->cls = c; h->magic = 0x6EA9;

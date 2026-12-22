@@ -259,7 +259,10 @@ static u64 loadImage(const std::string& winPath) {
 }
 
 static void reg_win2();
+extern void (*rt_on_oom)();
+static void dumpReads();
 void reg_win() {
+  rt_on_oom = dumpReads;
   reg_win2();
   // ---- process, thread, errors
   DEF("GetCurrentProcess", []() -> u64 { return ~0ull; });
@@ -433,6 +436,27 @@ static void fileFail(const char* op, const std::string& host) {
   errno = e;
 }
 static u32 winError(int e) { return e == ENOENT ? 2 : e == EEXIST ? 183 : e == ENOTEMPTY ? 145 : e == EACCES || e == EPERM || e == EISDIR ? 5 : e == ENOSPC ? 112 : 3; }
+// The last file reads. A size that is far too large usually comes out of a file, so this is printed when the heap cannot serve it.
+struct ReadNote { int fd; long long at; u32 asked; long got; unsigned char head[16]; };
+static ReadNote g_reads[24];
+static std::atomic<unsigned> g_readCount{0};
+static void noteRead(int fd, long long at, u32 asked, long got, const void* b) {
+  ReadNote& r = g_reads[g_readCount++ % 24];
+  r = {fd, at, asked, got, {0}};
+  if (got > 0) memcpy(r.head, b, got < 16 ? got : 16);
+}
+static void dumpReads() {
+  unsigned end = g_readCount, start = end > 24 ? end - 24 : 0;
+  for (unsigned i = start; i < end; i++) {
+    ReadNote& r = g_reads[i % 24];
+    char link[64], path[512], hex[40] = {0};
+    snprintf(link, sizeof link, "/proc/self/fd/%d", r.fd);  // still open: CloseHandle does not close files
+    ssize_t n = readlink(link, path, sizeof path - 1);
+    path[n > 0 ? n : 0] = 0;
+    for (int k = 0; k < 16; k++) snprintf(hex + 2 * k, 3, "%02x", r.head[k]);
+    rlog("read: %s at %lld, asked %u, got %ld, starts %s", path, r.at, r.asked, r.got, hex);
+  }
+}
 static u64 openFile(const std::string& p, u32 access, u32 share, u32 disp) {
   // write access is also GENERIC_ALL, FILE_WRITE_DATA and FILE_APPEND_DATA, not only GENERIC_WRITE
   bool wr = access & 0x50000006, rd = access & 0x90000001;
@@ -720,8 +744,10 @@ static void reg_win2() {
     int fd = fdOf(h);
     if (fd < 0) { self()->err = 6; return 0; }
     off_t at = ov ? (off_t)(*(u32*)(ov + 16) | (u64)*(u32*)(ov + 20) << 32) : 0;
+    long long pos = ov ? (long long)at : (long long)lseek(fd, 0, SEEK_CUR);
     ssize_t r = ov ? pread(fd, b, n, at) : read(fd, b, n);
     if (r < 0 && ov && errno == ESPIPE) r = read(fd, b, n);
+    noteRead(fd, pos, n, (long)r, b);
     if (r < 0) { self()->err = 5; return 0; }
     if (got) *got = (u32)r;
     if (!ov) return 1;

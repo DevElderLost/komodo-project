@@ -103,9 +103,16 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     File files = getExternalFilesDir(null) != null ? getExternalFilesDir(null) : getFilesDir();
     File save = new File(files, "save");
     save.mkdirs();
+    // Unity's asset cache: rebuilt from the game's own files. A half-written entry from an earlier crash would be read back.
+    deleteTree(new File(save, "Users/player/AppData/Roaming/Unity"));
     String driverName = installDriver(dir);
     String driverDir = new File(getFilesDir(), "driver").getAbsolutePath() + "/";
     Runner.start(dir, save.getAbsolutePath(), files.getAbsolutePath(), h.getSurface(), trace, getApplicationInfo().nativeLibraryDir, driverDir, driverName, mode);
+  }
+  private static void deleteTree(File f) {
+    File[] inside = f.listFiles();
+    if (inside != null) for (File c : inside) deleteTree(c);
+    f.delete();
   }
   /**
    * A custom Vulkan driver (Turnip) is put in the folder "turnip" inside the game folder: the files of a Winlator driver package (meta.json and the .so).
