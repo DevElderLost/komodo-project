@@ -19,12 +19,16 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.RandomAccessFile;
 
-/** Runs the game on a surface and shows the end of run.log (in the game folder) on top of it. The log is what we need from a test. */
+/**
+ * Runs the game on a surface and shows the end of its log (in the game folder) on top of it. The log is what we need from a test.
+ * Runs in its own process (see the manifest): leaving this screen ends the game, so the next start can use another mode.
+ */
 public class GameActivity extends Activity implements SurfaceHolder.Callback {
   private static boolean started;
   private TextView log;
   private final Handler handler = new Handler();
   private File logFile;
+  private String mode;
   private boolean trace;
 
   @Override protected void onCreate(Bundle b) {
@@ -34,9 +38,11 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     trace = getIntent().getBooleanExtra("trace", false);
     File files = getExternalFilesDir(null) != null ? getExternalFilesDir(null) : getFilesDir();
     String dir = getIntent().getStringExtra("dir");
-    File inGame = dir != null ? new File(dir, "run.log") : null;
+    mode = getIntent().getStringExtra("mode");
+    if (mode == null) mode = Mode.of(dir);
+    File inGame = dir != null ? new File(dir, Mode.logName(mode)) : null;
     // the game folder is where the log is written (it can be opened from a file manager); the app folder is the fallback
-    logFile = inGame != null && inGame.getParentFile() != null && inGame.getParentFile().canWrite() ? inGame : new File(files, "run.log");
+    logFile = inGame != null && inGame.getParentFile() != null && inGame.getParentFile().canWrite() ? inGame : new File(files, Mode.logName(mode));
     FrameLayout root = new FrameLayout(this);
     SurfaceView sv = new SurfaceView(this);
     sv.getHolder().addCallback(this);
@@ -50,6 +56,12 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     root.addView(log, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM));
     setContentView(root);
     tick.run();
+  }
+
+  @Override protected void onDestroy() {
+    super.onDestroy();
+    handler.removeCallbacks(tick);
+    if (isFinishing()) android.os.Process.killProcess(android.os.Process.myPid());  // the game cannot be stopped or started twice in one process
   }
 
   private final Runnable tick = new Runnable() {
@@ -73,7 +85,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     save.mkdirs();
     String driverName = installDriver(dir);
     String driverDir = new File(getFilesDir(), "driver").getAbsolutePath() + "/";
-    Runner.start(dir, save.getAbsolutePath(), files.getAbsolutePath(), h.getSurface(), trace, getApplicationInfo().nativeLibraryDir, driverDir, driverName);
+    Runner.start(dir, save.getAbsolutePath(), files.getAbsolutePath(), h.getSurface(), trace, getApplicationInfo().nativeLibraryDir, driverDir, driverName, mode);
   }
   /**
    * A custom Vulkan driver (Turnip) is put in the folder "turnip" inside the game folder: the files of a Winlator driver package (meta.json and the .so).

@@ -23,8 +23,8 @@ Local build: `ANDROID_HOME=... bash android/build.sh` (JDK 11+, CMake, Ninja, ND
 
 ## Run the game (test)
 The app has a button **Jalankan game (uji)**. It starts the translated game on a surface, with the Vulkan bridge to the phone's `libvulkan.so`.
-The log is written to `run.log` **in the game folder** (reachable from any file manager on Android 11 and later) and its end is shown on the screen; send a screenshot of it or the whole file.
-The first start translates for about 15 seconds and stores `game.cache`. Needs the game folder with `DurangoV2_Data` (data files, `Managed/`) and `d3d11.dll` and `dxgi.dll` of DXVK x64 next to the exe.
+The log is written to `run_<mode>.log` (`run_dxvk_1.10.3.log`, `run_dxvk_2.4.1.log`, `run_opengles.log`) **in the game folder** (reachable from any file manager on Android 11 and later) and its end is shown on the screen; send a screenshot of it or the whole file.
+The first start translates for about 15 seconds and stores `game_<mode>.cache`. Needs the game folder with `DurangoV2_Data` (data files, `Managed/`) and `d3d11.dll` and `dxgi.dll` of DXVK x64 next to the exe.
 
 ### Vulkan driver (needed on Adreno)
 The stock driver of an Adreno 610 (Vulkan 1.1) is refused by DXVK ("Requested feature level not supported"). Put a **Turnip** driver in the folder `turnip` inside the game folder:
@@ -32,7 +32,7 @@ the files of a Winlator driver package (`meta.json` and the `.so` it names). The
 The log says `custom Vulkan driver ... loaded` or `FAILED, using the driver of the phone`.
 
 ### OpenGL ES renderer (experimental, without DXVK)
-Put an empty file named `gles.txt` in the game folder. The game's `d3d11.dll`, `dxgi.dll` and the Turnip driver are then not used. Delete the file to go back to DXVK.
+Turn on the OpenGL ES switch in the app (it creates an empty file named `gles.txt` in the game folder). The game's `d3d11.dll`, `dxgi.dll` and the Turnip driver are then not used. Turn the switch off (or delete the file) to go back to DXVK.
 
 ## Analyse on a PC or in Codespaces
 ```bash

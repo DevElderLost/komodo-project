@@ -585,8 +585,9 @@ bool Emit::go() {
   switch (M) {
     I(FNSTCW): if (!ismem(o[0])) { fail(); break; } a.movi(0, S1, 0x37F); str(1, S1, o[0]); break;  // x87 control word: always the default, rounding modes are not followed
     I(FLDCW): I(FNCLEX): I(FNINIT): break;
-    I(NOP): I(ENDBR64): I(PREFETCHT0): I(PREFETCHNTA): I(PREFETCHW): I(CLD): I(PAUSE): I(FWAIT): break;
+    I(NOP): I(ENDBR64): I(PREFETCHT0): I(PREFETCHT1): I(PREFETCHT2): I(PREFETCHNTA): I(PREFETCHW): I(CLD): I(PAUSE): I(FWAIT): break;
     I(MFENCE): I(LFENCE): I(SFENCE): a.w(0xD5033BBF); break;
+    I(MOVNTI): str(lg(b), gpr(o[1].reg.value).id, o[0]); break;  // non-temporal hint only: a plain store
     I(MOV): {
       if (isreg(o[0]) && ZydisRegisterGetClass(o[0].reg.value) == ZYDIS_REGCLASS_SEGMENT) { fail(); break; }
       if (isimm(o[1])) {

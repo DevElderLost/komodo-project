@@ -225,6 +225,18 @@ void reg_win() {
     *(u64*)(s + 24) = 0xff; *(u32*)(s + 32) = (u32)std::max(1, (int)sysconf(_SC_NPROCESSORS_ONLN)); *(u32*)(s + 36) = 8664; *(u32*)(s + 40) = 65536;
   });
   DEF("GetNativeSystemInfo", [](u8* s) { memset(s, 0, 48); *(u16*)s = 9; *(u32*)(s + 4) = 4096; *(u64*)(s + 8) = 0x10000; *(u64*)(s + 16) = 0x7FFFFFFEFFFFull; *(u64*)(s + 24) = 0xff; *(u32*)(s + 32) = (u32)std::max(1, (int)sysconf(_SC_NPROCESSORS_ONLN)); *(u32*)(s + 40) = 65536; });
+  // one SYSTEM_LOGICAL_PROCESSOR_INFORMATION (32 bytes) per core, then one for the package
+  DEF("GetLogicalProcessorInformation", [](u8* buf, u32* len) -> int {
+    u32 n = (u32)std::min(64, std::max(1, (int)sysconf(_SC_NPROCESSORS_ONLN))), need = (n + 1) * 32;
+    if (!len) { self()->err = 87; return 0; }
+    if (!buf || *len < need) { *len = need; self()->err = 122; return 0; }  // ERROR_INSUFFICIENT_BUFFER
+    memset(buf, 0, need);
+    for (u32 i = 0; i < n; i++) *(u64*)(buf + i * 32) = 1ull << i;  // Relationship 0: processor core
+    *(u64*)(buf + n * 32) = n == 64 ? ~0ull : (1ull << n) - 1;
+    *(u32*)(buf + n * 32 + 8) = 3;  // processor package
+    *len = need;
+    return 1;
+  });
   DEF("GetTickCount", []() -> u32 { return (u32)((monoNs() - g_qpc0) / 1000000); });
   DEF("GetTickCount64", []() -> u64 { return (monoNs() - g_qpc0) / 1000000; });
   DEF("timeGetTime", []() -> u32 { return (u32)((monoNs() - g_qpc0) / 1000000); });

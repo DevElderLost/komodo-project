@@ -6,7 +6,7 @@
   <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
   <application android:label="Durango Port M0" android:allowBackup="false" android:extractNativeLibs="true" android:requestLegacyExternalStorage="true"
       android:theme="@android:style/Theme.Material.NoActionBar" android:largeHeap="true">
-    <activity android:name=".GameActivity" android:exported="false" android:screenOrientation="sensorLandscape" android:configChanges="orientation|screenSize|keyboardHidden|screenLayout|smallestScreenSize|density" android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen" />
+    <activity android:name=".GameActivity" android:process=":game" android:exported="false" android:screenOrientation="sensorLandscape" android:configChanges="orientation|screenSize|keyboardHidden|screenLayout|smallestScreenSize|density" android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen" />
     <activity android:name=".MainActivity" android:exported="true">
       <intent-filter>
         <action android:name="android.intent.action.MAIN" />

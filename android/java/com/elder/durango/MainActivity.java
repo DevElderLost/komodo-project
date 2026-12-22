@@ -9,20 +9,28 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.provider.Settings;
+import android.text.Editable;
 import android.text.InputType;
+import android.text.TextWatcher;
 import android.util.TypedValue;
 import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
+import android.widget.Switch;
 import android.widget.TextView;
+import java.io.File;
+import java.io.IOException;
 
 /** Milestone 0: pick the PC game folder, translate it on the phone and show a report. */
 public class MainActivity extends Activity {
   private EditText path;
   private TextView out;
   private Button run;
+  private Switch gles;
+  private TextView modeInfo;
+  private boolean syncing;  // the switch is being set from gles.txt, not by the player
 
   @Override protected void onCreate(Bundle b) {
     super.onCreate(b);
@@ -59,6 +67,19 @@ public class MainActivity extends Activity {
     again.setOnClickListener(v -> start(sp, false));
     root.addView(again);
 
+    gles = new Switch(this);
+    gles.setText("Pakai OpenGL ES (mati = Vulkan/DXVK)");
+    gles.setOnCheckedChangeListener((v, on) -> { if (!syncing) setGles(on); });
+    root.addView(gles);
+
+    modeInfo = new TextView(this);
+    root.addView(modeInfo);
+    path.addTextChangedListener(new TextWatcher() {
+      @Override public void beforeTextChanged(CharSequence s, int a, int c, int d) {}
+      @Override public void onTextChanged(CharSequence s, int a, int b, int c) {}
+      @Override public void afterTextChanged(Editable s) { showMode(); }
+    });
+
     Button play = new Button(this);
     play.setText("Jalankan game (uji)");
     play.setOnClickListener(v -> {
@@ -66,6 +87,7 @@ public class MainActivity extends Activity {
       sp.edit().putString("dir", path.getText().toString().trim()).apply();
       Intent i = new Intent(this, GameActivity.class);
       i.putExtra("dir", path.getText().toString().trim());
+      i.putExtra("mode", Mode.of(path.getText().toString().trim()));
       startActivity(i);
     });
     root.addView(play);
@@ -79,6 +101,31 @@ public class MainActivity extends Activity {
     sv.addView(out);
     root.addView(sv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
     setContentView(root);
+  }
+
+  @Override protected void onResume() {
+    super.onResume();
+    showMode();  // the file access or the DLLs in the game folder may have changed
+  }
+
+  /** The switch is stored as gles.txt in the game folder. */
+  private void setGles(boolean on) {
+    File f = Mode.glesFile(path.getText().toString().trim());
+    try {
+      if (!hasAccess()) out.setText("Akses file belum diberikan. Tekan \"Beri akses semua file\" dulu.");
+      else if (on && !f.exists() && !f.createNewFile()) out.setText("Gagal membuat " + f);
+      else if (!on && f.exists() && !f.delete()) out.setText("Gagal menghapus " + f);
+    } catch (IOException e) { out.setText("Gagal membuat " + f + ": " + e.getMessage()); }
+    showMode();
+  }
+
+  private void showMode() {
+    String dir = path.getText().toString().trim();
+    String mode = Mode.of(dir);
+    syncing = true;
+    gles.setChecked(Mode.GLES.equals(mode));
+    syncing = false;
+    modeInfo.setText("Mode: " + mode + "  |  log: " + Mode.logName(mode));
   }
 
   private boolean hasAccess() {

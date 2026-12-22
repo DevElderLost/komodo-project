@@ -1,4 +1,4 @@
-// The Android host: the game runs on its own thread inside the app. Log: logcat and <game folder>/run.log (the screen of GameActivity shows its end).
+// The Android host: the game runs on its own thread inside the app. Log: logcat and <game folder>/run_<mode>.log (the screen of GameActivity shows its end).
 #include "rt.h"
 #include "../native/modules.h"
 #include <android/log.h>
@@ -86,20 +86,22 @@ static void onSignal(int s, siginfo_t* i, void* u) {
   _exit(139);
 }
 
-struct Start { std::string game, save, files; bool trace; };
+struct Start { std::string game, save, files; bool trace; std::string mode; };  // mode: "opengles" or "dxvk_<version>", see Mode.java
 static void* gameMain(void* p) {
   Start* st = (Start*)p;
   // The log lives in the game folder: on Android 11 and later Android/data cannot be opened by file managers, the game folder can.
-  std::string logPath = st->game + "/run.log";
+  const std::string logName = "/run_" + st->mode + ".log";
+  std::string logPath = st->game + logName;
   g_logFile = fopen(logPath.c_str(), "w");
-  if (!g_logFile) { logPath = st->files + "/run.log"; g_logFile = fopen(logPath.c_str(), "w"); }
+  if (!g_logFile) { logPath = st->files + logName; g_logFile = fopen(logPath.c_str(), "w"); }
   rt_log_sink = sink;
   struct sigaction sa = {};
   sa.sa_sigaction = onSignal; sa.sa_flags = SA_SIGINFO | SA_NODEFER;
   for (int s : {SIGSEGV, SIGBUS, SIGILL, SIGFPE}) sigaction(s, &sa, nullptr);
   cfg.gameDir = st->game; cfg.saveDir = st->save; cfg.trace = st->trace;
   rlog("Durango port (komodo), game folder %s, screen %dx%d, log file %s", st->game.c_str(), g_screenW, g_screenH, logPath.c_str());
-  cfg.gles = access((st->game + "/gles.txt").c_str(), F_OK) == 0;  // the player's switch for the OpenGL ES renderer
+  cfg.gles = st->mode == "opengles";
+  rlog("mode: %s", st->mode.c_str());
   std::string report;
   auto mods = findGameModules(st->game, report, cfg.gles);
   rlog("%s", report.c_str());
@@ -108,7 +110,7 @@ static void* gameMain(void* p) {
   if (cfg.gles) { gles_names(g_rec.dyn); rt_extra_reg = reg_gles; }
   std::string err;
   if (!g_rec.load(mods, err)) { rlog("load failed: %s", err.c_str()); return nullptr; }
-  std::string cache = st->files + "/game.cache";
+  std::string cache = st->files + "/game_" + st->mode + ".cache";  // one per mode, so switching does not translate again every time
   if (g_rec.loadCache(cache)) rlog("translation: read from the cache");
   else {
     rlog("translation: no cache (%s), translating now (about 15 seconds)", g_rec.cacheWhy.c_str());
@@ -121,9 +123,9 @@ static void* gameMain(void* p) {
   return nullptr;
 }
 
-extern "C" JNIEXPORT void JNICALL Java_com_elder_durango_Runner_start(JNIEnv* e, jclass, jstring game, jstring save, jstring files, jobject surface, jboolean trace, jstring hookDir, jstring driverDir, jstring driverName) {
+extern "C" JNIEXPORT void JNICALL Java_com_elder_durango_Runner_start(JNIEnv* e, jclass, jstring game, jstring save, jstring files, jobject surface, jboolean trace, jstring hookDir, jstring driverDir, jstring driverName, jstring mode) {
   auto s = [&](jstring j) { const char* c = e->GetStringUTFChars(j, nullptr); std::string r = c; e->ReleaseStringUTFChars(j, c); return r; };
-  Start* st = new Start{s(game), s(save), s(files), (bool)trace};
+  Start* st = new Start{s(game), s(save), s(files), (bool)trace, s(mode)};
   g_hookDir = s(hookDir); g_driverDir = s(driverDir); g_driverName = s(driverName);
   g_window = ANativeWindow_fromSurface(e, surface);
   if (g_window) { g_screenW = ANativeWindow_getWidth(g_window); g_screenH = ANativeWindow_getHeight(g_window); }
