@@ -3,6 +3,8 @@ AcquireSRWLockExclusive
 AppPolicyGetProcessTerminationMethod
 AppPolicyGetWindowingModel
 AreFileApisANSI
+freeaddrinfo
+getaddrinfo
 CloseThreadpoolTimer
 CloseThreadpoolWait
 CloseThreadpoolWork

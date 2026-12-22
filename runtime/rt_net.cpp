@@ -3,6 +3,7 @@
 #include <arpa/inet.h>
 #include <cerrno>
 #include <cstring>
+#include <ctime>
 #include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
@@ -12,6 +13,8 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <map>
+#include <mutex>
 #include <vector>
 
 static thread_local int t_err;
@@ -26,6 +29,20 @@ static int mapErr(int e) {
 }
 static int fail() { t_err = mapErr(errno); return -1; }
 static const u64 INVALID = ~0ull;
+// WSAEVENT: only what socket waits need. An event stands for the socket and the FD_* mask that WSAEventSelect gave it;
+// there is nothing to signal, waiting polls the socket. (Mono waits like this before a blocking accept, recv, ...)
+struct NetEvent { int fd = -1; u32 mask = 0; bool set = false; };
+static std::mutex g_em;
+static std::map<u64, NetEvent> g_events;
+static u64 g_nextEvent = 0x7e000000;
+static short pollFor(u32 mask) { return (short)((mask & 0x09 ? POLLIN : 0) | (mask & 0x12 ? POLLOUT : 0) | (mask & 0x20 ? POLLRDHUP : 0)); }  // READ|ACCEPT, WRITE|CONNECT, CLOSE
+// is the event signaled now? A socket that was closed meanwhile counts, so that the waiter is let go
+static bool eventReady(const NetEvent& e) {
+  if (e.set) return true;
+  if (e.fd < 0) return false;
+  pollfd p = {e.fd, pollFor(e.mask), 0};
+  return poll(&p, 1, 0) > 0;
+}
 static int afOf(int a) { return a == 23 ? AF_INET6 : a; }
 static void sockaddrIn(const u8* w, socklen_t n, u8* out) { memcpy(out, w, n); if (*(u16*)out == 23) *(u16*)out = AF_INET6; }
 static void sockaddrOut(u8* o, socklen_t n) { (void)n; if (*(u16*)o == AF_INET6) *(u16*)o = 23; }
@@ -56,7 +73,7 @@ void reg_net() {
   both("accept", 1, [](Ctx* c) {
     u8 a[128]; socklen_t n = sizeof a; u8* out = getArg<u8*>(c, 1); int* len = getArg<int*>(c, 2);
     int s = accept((int)getArg<u64>(c, 0), out ? (sockaddr*)a : nullptr, out ? &n : nullptr);
-    if (s < 0) { fail(); c->gpr[0] = INVALID; return; }
+    if (s < 0) { fail(); rlog("accept: %s", strerror(errno)); c->gpr[0] = INVALID; return; }
     if (out) { sockaddrOut(a, n); memcpy(out, a, std::min<socklen_t>(n, len ? *len : n)); if (len) *len = (int)n; }
     c->gpr[0] = (u64)s;
   });
@@ -90,7 +107,9 @@ void reg_net() {
     int L, N; int level = (int)getArg<u32>(c, 1), name = (int)getArg<u32>(c, 2); const void* v = getArg<void*>(c, 3); int len = (int)getArg<u32>(c, 4);
     if (level == 0xffff && (name == 0x1005 || name == 0x1006)) { u32 ms = *(const u32*)v; timeval tv = {(time_t)(ms / 1000), (suseconds_t)(ms % 1000 * 1000)}; setsockopt((int)getArg<u64>(c, 0), SOL_SOCKET, name == 0x1006 ? SO_RCVTIMEO : SO_SNDTIMEO, &tv, sizeof tv); c->gpr[0] = 0; return; }
     if (!optName(level, name, L, N)) { c->gpr[0] = 0; return; }  // unknown options are accepted and ignored
-    c->gpr[0] = (u32)(setsockopt((int)getArg<u64>(c, 0), L, N, v, len) < 0 ? fail() : 0);
+    int r = setsockopt((int)getArg<u64>(c, 0), L, N, v, len);
+    if (r < 0) { r = fail(); rlog("setsockopt(socket %llx, %d, %d): %s", (unsigned long long)getArg<u64>(c, 0), level, name, strerror(errno)); }
+    c->gpr[0] = (u32)r;
   });
   both("getsockopt", 7, [optName](Ctx* c) {
     int L, N; int level = (int)getArg<u32>(c, 1), name = (int)getArg<u32>(c, 2); void* v = getArg<void*>(c, 3); int* len = getArg<int*>(c, 4);
@@ -160,6 +179,55 @@ void reg_net() {
   });
   raw("freeaddrinfo", [](Ctx* c) {
     for (u8* g = getArg<u8*>(c, 0); g;) { u8* next = *(u8**)(g + 40); gfree(g); g = next; }
+  });
+  raw("WSACreateEvent", [](Ctx* c) { std::lock_guard<std::mutex> l(g_em); u64 h = g_nextEvent; g_nextEvent += 4; g_events[h] = {}; c->gpr[0] = h; });
+  raw("WSACloseEvent", [](Ctx* c) { std::lock_guard<std::mutex> l(g_em); c->gpr[0] = (u32)g_events.erase(getArg<u64>(c, 0)); });
+  raw("WSASetEvent", [](Ctx* c) { std::lock_guard<std::mutex> l(g_em); auto it = g_events.find(getArg<u64>(c, 0)); if (it != g_events.end()) it->second.set = true; c->gpr[0] = it != g_events.end(); });
+  raw("WSAResetEvent", [](Ctx* c) { std::lock_guard<std::mutex> l(g_em); auto it = g_events.find(getArg<u64>(c, 0)); if (it != g_events.end()) it->second.set = false; c->gpr[0] = it != g_events.end(); });
+  raw("WSAEventSelect", [](Ctx* c) {
+    int s = (int)getArg<u64>(c, 0); u64 h = getArg<u64>(c, 1); u32 mask = getArg<u32>(c, 2);
+    int fl = fcntl(s, F_GETFL, 0);
+    if (fl < 0) { c->gpr[0] = (u32)fail(); return; }
+    if (mask) fcntl(s, F_SETFL, fl | O_NONBLOCK);  // as on Windows; the caller switches it back with ioctlsocket
+    std::lock_guard<std::mutex> l(g_em);
+    auto it = g_events.find(h);
+    if (it != g_events.end()) { it->second.fd = mask ? s : -1; it->second.mask = mask; }
+    else if (mask) { t_err = 10022; c->gpr[0] = (u32)-1; return; }
+    c->gpr[0] = 0;
+  });
+  // (count, events, waitAll, ms, alertable). APCs are not delivered.
+  raw("WSAWaitForMultipleEvents", [](Ctx* c) {
+    u32 n = getArg<u32>(c, 0); const u64* hs = getArg<const u64*>(c, 1); bool all = getArg<int>(c, 2) != 0; u32 ms = getArg<u32>(c, 3);
+    timespec t0, t; clock_gettime(CLOCK_MONOTONIC, &t0);
+    for (;;) {
+      u32 ready = 0, first = 0;
+      {
+        std::lock_guard<std::mutex> l(g_em);
+        for (u32 i = n; i-- > 0;) {
+          auto it = g_events.find(hs[i]);
+          if (it == g_events.end()) { t_err = 6; c->gpr[0] = 0xFFFFFFFFu; return; }
+          if (eventReady(it->second)) { ready++; first = i; }
+        }
+      }
+      if (all ? ready == n : ready > 0) { c->gpr[0] = all ? 0 : first; return; }
+      clock_gettime(CLOCK_MONOTONIC, &t);
+      if (ms != 0xFFFFFFFFu && (t.tv_sec - t0.tv_sec) * 1000 + (t.tv_nsec - t0.tv_nsec) / 1000000 >= (long)ms) { c->gpr[0] = 0x102; return; }
+      usleep(2000);
+    }
+  });
+  // WSANETWORKEVENTS: long lNetworkEvents; int iErrorCode[10], indexed by the FD_* bit number
+  raw("WSAEnumNetworkEvents", [](Ctx* c) {
+    int s = (int)getArg<u64>(c, 0); u64 h = getArg<u64>(c, 1); int* out = getArg<int*>(c, 2);
+    u32 mask = 0;
+    { std::lock_guard<std::mutex> l(g_em); for (auto& e : g_events) if (e.second.fd == s) mask = e.second.mask; auto it = g_events.find(h); if (it != g_events.end()) it->second.set = false; }
+    pollfd p = {s, pollFor(mask), 0};
+    if (poll(&p, 1, 0) < 0 || (p.revents & POLLNVAL)) { t_err = 10038; c->gpr[0] = (u32)-1; return; }
+    memset(out, 0, 44);
+    if (p.revents & POLLIN) out[0] |= mask & 0x09;
+    if (p.revents & (POLLOUT | POLLERR)) out[0] |= mask & 0x12;
+    if (p.revents & (POLLRDHUP | POLLHUP)) out[0] |= mask & 0x20;
+    if ((out[0] & 0x10) && (p.revents & POLLERR)) { int e = 0; socklen_t n = sizeof e; getsockopt(s, SOL_SOCKET, SO_ERROR, &e, &n); if (e) out[1 + 4] = mapErr(e); }
+    c->gpr[0] = 0;
   });
   both("WSAStartup", 115, [](Ctx* c) { u16 v = (u16)getArg<u32>(c, 0); u8* d = getArg<u8*>(c, 1); memset(d, 0, 408); *(u16*)d = v; *(u16*)(d + 2) = 0x202; c->gpr[0] = 0; });
   both("WSACleanup", 116, [](Ctx* c) { c->gpr[0] = 0; });

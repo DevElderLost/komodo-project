@@ -78,6 +78,8 @@ extern const char* const kDynamicNames[] = {
   "WakeByAddressSingle",
   "WakeConditionVariable",
   "__wine_dbg_output",
+  "freeaddrinfo",
+  "getaddrinfo",
   "vkAcquireFullScreenExclusiveModeEXT",
   "vkAcquireNextImageKHR",
   "vkAllocateCommandBuffers",
