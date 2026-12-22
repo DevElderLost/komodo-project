@@ -154,7 +154,7 @@ void Emit::x87() {
   } else {
     int m = 0xC0 | reg << 3 | rm;
     if (k == 0 || k == 4 || k == 6) known = reg != 2 && reg != 3;
-    else if (k == 1) known = reg <= 1 || m == 0xD0 || m == 0xE0 || m == 0xE1 || (m >= 0xE8 && m <= 0xEE) || (m >= 0xF0 && m <= 0xF3) || m == 0xF5 || m == 0xF8 || m >= 0xFA;
+    else if (k == 1) known = reg <= 1 || m == 0xD0 || m == 0xE0 || m == 0xE1 || m == 0xE5 || (m >= 0xE8 && m <= 0xEE) || (m >= 0xF0 && m <= 0xF3) || m == 0xF5 || m == 0xF8 || m >= 0xFA;
     else if (k == 5) known = reg == 0 || reg == 2 || reg == 3;
     else known = k == 7 && m == 0xE0;
   }

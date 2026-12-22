@@ -74,6 +74,12 @@ extern "C" void rt_x87(Ctx* c, u32 op, u64 addr) {
     case 0xD0: break;
     case 0xE0: st(0) = -st(0); break;
     case 0xE1: st(0) = fabs(st(0)); break;
+    case 0xE5: {  // fxam: C3, C2, C0 give the class of st(0), C1 its sign (empty registers are not tracked). Mono's fmod uses it
+      double v = st(0);
+      int cls = std::fpclassify(v);
+      c->fsw = (std::signbit(v) ? 0x200 : 0) | (cls == FP_NAN ? 0x100 : cls == FP_INFINITE ? 0x500 : cls == FP_ZERO ? 0x4000 : cls == FP_SUBNORMAL ? 0x4400 : 0x400);
+      break;
+    }
     case 0xE8: push(1.0); break;
     case 0xE9: push(log2(10.0)); break;
     case 0xEA: push(log2(M_E)); break;
