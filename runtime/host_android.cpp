@@ -24,6 +24,7 @@ extern const char* const kDynamicNames[];
 u64 dbt_guest_of(u64 hostPc, u64* blockVa);
 void dbt_history();
 u32 dbt_report();
+u32 dbt_count();
 void rt_where();
 extern std::atomic<int> g_frames;
 void dbt_names(u64 guestSp, u64 obj);
@@ -96,13 +97,14 @@ static void dumpCrash(const mcontext_t& m) {
     for (int k = 0; k < 16; k += 4) rlog("stack+%x: %llx %llx %llx %llx", k * 8, (unsigned long long)((u64*)sp)[k], (unsigned long long)((u64*)sp)[k + 1], (unsigned long long)((u64*)sp)[k + 2], (unsigned long long)((u64*)sp)[k + 3]);
   dbt_names(sp, m.regs[1]);  // rcx: the object of the method that crashed
 }
-// Says where every thread is, a few times after the start: a game that stops moving does not crash and logs nothing by itself.
+// Says where every thread is, a few times after the start, then only the progress for ten minutes: a game that stops moving does not crash and logs nothing by itself.
 static void* watchdog(void*) {
-  for (int i = 1; i <= 4; i++) {
+  for (int i = 1; i <= 30; i++) {
     sleep(20);
     rlog("---- after %d s: %d frames drawn", i * 20, g_frames.load());
-    rt_where();
-    u32 n = dbt_report();
+    u32 n;
+    if (i <= 4) { rt_where(); n = dbt_report(); }
+    else n = dbt_count();
     rlog("---- %u run-time dispatches so far", n);
   }
   return nullptr;

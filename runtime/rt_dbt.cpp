@@ -10,7 +10,16 @@
 #include <unordered_map>
 
 struct Block { u8* code; size_t bytes; std::vector<u8> src; u64 va; };
-static std::unordered_map<u64, Block> g_blocks;
+// A Block is never changed or freed once it is in the table (its code is never reused either), so a thread may keep a
+// pointer to it without the lock. A retranslation puts a new Block in the table and leaves the old one alone.
+static std::unordered_map<u64, const Block*> g_blocks;
+// The blocks this thread used last. Mono's code leaves a block at every branch and call, millions of times a second,
+// and the lock and the table lookup are too slow for that.
+struct Cached { u64 va; const Block* b; };
+enum { kCacheBits = 12 };
+static thread_local Cached t_cache[1 << kCacheBits];
+static Cached& cacheSlot(u64 va) { return t_cache[(va ^ (va >> kCacheBits)) & ((1 << kCacheBits) - 1)]; }
+static bool unchanged(const Block& b) { return !memcmp(b.src.data(), (const void*)b.va, b.src.size()); }
 static std::mutex g_dm;
 static u8 *g_stubs, *g_dyn;
 static size_t g_dynUsed, g_dynCap;
@@ -171,7 +180,7 @@ void dbt_history() {
     auto it = done ? g_blocks.end() : g_blocks.find(va);
     if (it == g_blocks.end()) continue;
     std::string h; char t[4];
-    for (u8 c : it->second.src) { snprintf(t, sizeof t, "%02x", c); h += t; }
+    for (u8 c : it->second->src) { snprintf(t, sizeof t, "%02x", c); h += t; }
     rlog("x86 %llx: %s", (U)va, h.c_str());
   }
 }
@@ -183,6 +192,8 @@ u32 dbt_report() {
   dbt_history();
   return g_seenPos.load();
 }
+// the same count without the dump, for the later reports of the watchdog
+u32 dbt_count() { return g_seenPos.load(); }
 
 // Asks Mono itself which C# method an address of JIT code belongs to. Runs guest code from the crash handler,
 // so it comes last: everything else is already in the log if this fails.
@@ -270,9 +281,11 @@ extern "C" void rt_dispatch(Ctx* c, u64 va) {
   static int logged = 0;
   if (cfg.trace && logged < 60 && va >= 0x1444e0000ull) { logged++; rlog("dispatch %llx rsp=%llx rbp=%llx rax=%llx lr=%llx", (unsigned long long)va, (unsigned long long)c->gpr[4], (unsigned long long)c->gpr[5], (unsigned long long)c->gpr[0], (unsigned long long)(c->lr)); }
   if (u64 t = rt_static_target(va)) { c->skip = t; return; }  // code that was translated in advance, and the import thunks
+  Cached& slot = cacheSlot(va);
+  if (slot.va == va && slot.b && unchanged(*slot.b)) { c->skip = (u64)slot.b->code; return; }
   std::lock_guard<std::mutex> l(g_dm);
   auto it = g_blocks.find(va);
-  if (it != g_blocks.end() && !memcmp(it->second.src.data(), (void*)va, it->second.src.size())) { c->skip = (u64)it->second.code; return; }
+  if (it != g_blocks.end() && unchanged(*it->second)) { slot = {va, it->second}; c->skip = (u64)it->second->code; return; }
   if (it != g_blocks.end()) g_nRetranslated++;
   if (va < Recomp::BASE) {
     u64* sp = (u64*)c->gpr[4];
@@ -280,15 +293,16 @@ extern "C" void rt_dispatch(Ctx* c, u64 va) {
     rlog("rbp=%llx", (unsigned long long)c->gpr[5]);
     fatal("jump to bad address %llx", (unsigned long long)va);
   }
-  Block b = build(va);
+  const Block* b = new Block(build(va));
   g_nBlocks++;
   if (cfg.trace && (g_nBlocks % 2000) == 0) rlog("run-time translation: %llu blocks, %llu translated again", (unsigned long long)g_nBlocks, (unsigned long long)g_nRetranslated);
-  c->skip = (u64)b.code;
-  g_blocks[va] = std::move(b);
+  c->skip = (u64)b->code;
+  g_blocks[va] = b;
+  slot = {va, b};
 }
 
 // for crash reports: the guest address of the block that contains a host address
 u64 dbt_guest_of(u64 hostPc, u64* blockVa) {
-  for (auto& kv : g_blocks) if (hostPc >= (u64)kv.second.code && hostPc < (u64)kv.second.code + kv.second.bytes) { if (blockVa) *blockVa = kv.first; std::string s; char b[8]; for (u8 c : kv.second.src) { snprintf(b, sizeof b, "%02x", c); s += b; } rlog("block bytes: %s", s.c_str()); return kv.first; }
+  for (auto& kv : g_blocks) if (hostPc >= (u64)kv.second->code && hostPc < (u64)kv.second->code + kv.second->bytes) { if (blockVa) *blockVa = kv.first; std::string s; char b[8]; for (u8 c : kv.second->src) { snprintf(b, sizeof b, "%02x", c); s += b; } rlog("block bytes: %s", s.c_str()); return kv.first; }
   return 0;
 }
