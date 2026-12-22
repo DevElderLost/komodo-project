@@ -22,7 +22,7 @@ extern ptrdiff_t g_dynDelta;
 extern const char* const kDynamicNames[];
 u64 dbt_guest_of(u64 hostPc, u64* blockVa);
 void dbt_history();
-void dbt_names(u64 guestSp);
+void dbt_names(u64 guestSp, u64 obj);
 void gles_names(std::vector<std::string>& dyn);
 void reg_gles();
 
@@ -90,7 +90,7 @@ static void dumpCrash(const mcontext_t& m) {
   u64 sp = m.regs[4];
   if (greadable(sp) && greadable(sp + 127))
     for (int k = 0; k < 16; k += 4) rlog("stack+%x: %llx %llx %llx %llx", k * 8, (unsigned long long)((u64*)sp)[k], (unsigned long long)((u64*)sp)[k + 1], (unsigned long long)((u64*)sp)[k + 2], (unsigned long long)((u64*)sp)[k + 3]);
-  dbt_names(sp);
+  dbt_names(sp, m.regs[1]);  // rcx: the object of the method that crashed
 }
 static void onSignal(int s, siginfo_t* i, void* u) {
   static volatile sig_atomic_t entered = 0;

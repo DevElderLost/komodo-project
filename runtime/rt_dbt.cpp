@@ -179,7 +179,7 @@ void dbt_history() {
 u64 rt_static_target(u64 va);
 // Asks Mono itself which C# method an address of JIT code belongs to. Runs guest code from the crash handler,
 // so it comes last: everything else is already in the log if this fails.
-void dbt_names(u64 guestSp) {
+void dbt_names(u64 guestSp, u64 obj) {
   typedef unsigned long long U;
   u64 mono = module_base("mono.dll");
   u64 pmip = mono ? module_export(mono, "mono_pmip") : 0;
@@ -210,6 +210,49 @@ void dbt_names(u64 guestSp) {
   for (u64 va : at) {
     const char* s = (const char*)guest_call(pmip, {va});
     rlog("name %llx: %s", (U)va, s ? s : "(unknown)");
+  }
+  // Interface calls (mov r10, MonoMethod; nops; call [rax - n]) of the methods on the stack: which method each site
+  // wants, and what its IMT slot in the object's vtable holds now. Two methods on one slot need an IMT thunk there.
+  u64 fullName = module_export(mono, "mono_method_full_name");
+  if (!fullName || !rt_static_target(fullName) || obj < 0x10000) { rlog("interface calls: cannot list"); return; }
+  u64 vtable = *(const u64*)obj;
+  rlog("object %llx vtable %llx", (U)obj, (U)vtable);
+  std::vector<u64> done;
+  for (u64 ret : rets) {
+    const char* s = (const char*)guest_call(pmip, {ret});
+    const char* r = s ? strstr(s, "(000000") : nullptr;
+    unsigned long long lo = 0, hi = 0;
+    if (!r || sscanf(r, "(%llx %llx)", &lo, &hi) != 2 || hi <= lo || hi - lo > 4096) continue;
+    bool seen = false;
+    for (u64 d : done) if (d == lo) seen = true;
+    if (seen) continue;
+    done.push_back(lo);
+    for (u64 p = lo; p < hi; p += 64) {
+      std::string h; char t[4];
+      for (u64 q = p; q < p + 64 && q < hi; q++) { snprintf(t, sizeof t, "%02x", *(const u8*)q); h += t; }
+      rlog("method %llx+%llx: %s", lo, (U)(p - lo), h.c_str());
+    }
+    for (u64 p = lo; p + 16 < hi; p++) {
+      const u8* c = (const u8*)p;
+      if (c[0] != 0x49 || c[1] != 0xBA) continue;
+      u64 method; memcpy(&method, c + 2, 8);
+      int k = 10;
+      while (k < 14 && c[k] == 0x90) k++;
+      if (c[k] != 0xFF || (c[k + 1] != 0x50 && c[k + 1] != 0x90)) continue;
+      int32_t disp = (int8_t)c[k + 2];
+      if (c[k + 1] == 0x90) memcpy(&disp, c + k + 2, 4);
+      u64 slot = vtable + (int64_t)disp;
+      u64 target = *(const u64*)slot;
+      const char* want = (const char*)guest_call(fullName, {method, 1});
+      rlog("site %llx: wants %llx %s, slot %d", (U)p, (U)method, want ? want : "(unknown)", disp);
+      const char* got = target ? (const char*)guest_call(pmip, {target}) : nullptr;
+      rlog("  slot holds %llx %s", (U)target, got ? got : "(unknown)");
+      if (target > 0x10000) {
+        std::string h; char t[4];
+        for (int i = 0; i < 64; i++) { snprintf(t, sizeof t, "%02x", ((const u8*)target)[i]); h += t; }
+        if (!got || !*got) rlog("  code there: %s", h.c_str());
+      }
+    }
   }
 }
 
