@@ -128,8 +128,15 @@ static Block build(u64 va) {
         size_t s = A.cbz(M == ZYDIS_MNEMONIC_JRCXZ, 1, 1); jumpTo(next, false); A.here(s); jumpTo(target, false);
       } else {
         int cc = Emit::ccOf(M), c = cc < 0 ? -1 : Emit::map(kind, cc);
-        if (c < 0) fatal("run-time translation: condition of %s at %llx", ZydisMnemonicGetString(M), (unsigned long long)p);
-        size_t s = A.bc(c); jumpTo(next, false); A.here(s); jumpTo(target, false);
+        if (c == -1) fatal("run-time translation: condition of %s at %llx", ZydisMnemonicGetString(M), (unsigned long long)p);
+        if (c >= 0) {
+          size_t s = A.bc(c); jumpTo(next, false); A.here(s); jumpTo(target, false);
+        } else {
+          // jz / jnz on the flags of FCMP: x86 sets ZF for "equal or unordered", which takes two ARM conditions
+          // (-2: jump if either holds, -3: jump if neither holds)
+          size_t eq = A.bc(EQ), un = A.bc(VS);
+          jumpTo(c == -2 ? next : target, false); A.here(eq); A.here(un); jumpTo(c == -2 ? target : next, false);
+        }
       }
       ended = true;
     } else if (M == ZYDIS_MNEMONIC_INT3 || M == ZYDIS_MNEMONIC_INT || M == ZYDIS_MNEMONIC_UD2 || M == ZYDIS_MNEMONIC_HLT) {
