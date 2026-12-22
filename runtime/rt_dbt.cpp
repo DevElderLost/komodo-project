@@ -43,7 +43,13 @@ static void dump(u64 from, int n) {
   for (int i = 0; i < n; i++) { snprintf(b, sizeof b, "%02x ", ((u8*)from)[i]); s += b; if (i % 16 == 15) s += "\n"; }
   rlog("bytes at %llx:\n%s", (unsigned long long)from, s.c_str());
 }
-static Block build(u64 va) {
+// NZCV means something else after (u)comis* (KFp) than after integer instructions (KInt). A jmp or jcc can leave a block
+// with FCMP flags that the next block reads (ucomisd; jnz; jp), so such an exit marks the address it asks the dispatcher
+// for, and the block found under the marked address is translated for those flags.
+static constexpr u64 kFpFlags = 1ull << 63;
+
+static Block build(u64 key) {
+  const u64 va = key & ~kFpFlags;
   std::vector<Insn> xs; std::vector<u64> pcs;
   u64 pc = va;
   while (xs.size() < 48) {
@@ -62,7 +68,9 @@ static Block build(u64 va) {
   u64 dispatch = (u64)g_stubs + g_dispatchOff, hook = (u64)g_stubs + g_hookOff;
   auto toStub = [&](u64 stub, bool call) { fixes.push_back({A.pos(), stub}); A.w(call ? 0x94000000u : 0x14000000u); };
   auto jumpTo = [&](u64 target, bool call) { A.movi(1, T1, target); toStub(dispatch, call); };
-  int kind = KInt;
+  int kind = key & kFpFlags ? KFp : KInt;
+  // for jmp, jcc and falling through; not for calls and returns, after which the flags mean nothing
+  auto branchTo = [&](u64 target) { jumpTo(kind == KFp ? target | kFpFlags : target, false); };
   bool ended = false;
   for (size_t i = 0; i < n && !ended; i++) {
     Insn& x = xs[i]; u64 p = pcs[i], next = p + x.i.length; auto M = x.i.mnemonic;
@@ -82,7 +90,7 @@ static Block build(u64 va) {
     };
     bool direct = x.o[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE && x.o[0].imm.is_relative;
     if (M == ZYDIS_MNEMONIC_JMP) {
-      if (direct) jumpTo(next + x.o[0].imm.value.s, false); else { operandToT1(); toStub(dispatch, false); }
+      if (direct) branchTo(next + x.o[0].imm.value.s); else { operandToT1(); toStub(dispatch, false); }
       ended = true;
     } else if (M == ZYDIS_MNEMONIC_CALL) {
       if (!direct) operandToT1();
@@ -125,17 +133,17 @@ static Block build(u64 va) {
     } else if (isJccX(x)) {
       u64 target = next + x.o[0].imm.value.s;
       if (M == ZYDIS_MNEMONIC_JRCXZ || M == ZYDIS_MNEMONIC_JECXZ) {
-        size_t s = A.cbz(M == ZYDIS_MNEMONIC_JRCXZ, 1, 1); jumpTo(next, false); A.here(s); jumpTo(target, false);
+        size_t s = A.cbz(M == ZYDIS_MNEMONIC_JRCXZ, 1, 1); branchTo(next); A.here(s); branchTo(target);
       } else {
         int cc = Emit::ccOf(M), c = cc < 0 ? -1 : Emit::map(kind, cc);
         if (c == -1) fatal("run-time translation: condition of %s at %llx", ZydisMnemonicGetString(M), (unsigned long long)p);
         if (c >= 0) {
-          size_t s = A.bc(c); jumpTo(next, false); A.here(s); jumpTo(target, false);
+          size_t s = A.bc(c); branchTo(next); A.here(s); branchTo(target);
         } else {
           // jz / jnz on the flags of FCMP: x86 sets ZF for "equal or unordered", which takes two ARM conditions
           // (-2: jump if either holds, -3: jump if neither holds)
           size_t eq = A.bc(EQ), un = A.bc(VS);
-          jumpTo(c == -2 ? next : target, false); A.here(eq); A.here(un); jumpTo(c == -2 ? target : next, false);
+          branchTo(c == -2 ? next : target); A.here(eq); A.here(un); branchTo(c == -2 ? target : next);
         }
       }
       ended = true;
@@ -147,7 +155,7 @@ static Block build(u64 va) {
       kind = ko;
     }
   }
-  if (!ended) jumpTo(pc, false);
+  if (!ended) branchTo(pc);
   size_t bytes = A.c.size() * 4;
   size_t at = (g_dynUsed + 15) & ~size_t(15);
   if (at + bytes > g_dynCap) fatal("run-time translation: out of code space (%zu blocks)", (size_t)g_nBlocks);
@@ -185,6 +193,7 @@ void dbt_history() {
     bool done = false;
     for (u32 k = begin; k < i; k++) if (g_seen[k % kSeen].va == va) done = true;
     auto it = done ? g_blocks.end() : g_blocks.find(va);
+    if (!done && it == g_blocks.end()) it = g_blocks.find(va | kFpFlags);
     if (it == g_blocks.end()) continue;
     std::string h; char t[4];
     for (u8 c : it->second->src) { snprintf(t, sizeof t, "%02x", c); h += t; }
@@ -215,7 +224,7 @@ void dbt_names(u64 guestSp, u64 obj) {
     if (at.size() < 80) at.push_back(va);
   };
   u32 end = g_seenPos.load(), begin = end > kSeen ? end - kSeen : 0;
-  for (u32 i = end; i > begin; i--) { u64 va = g_seen[(i - 1) % kSeen].va; if (g_blocks.count(va)) add(va); }
+  for (u32 i = end; i > begin; i--) { u64 va = g_seen[(i - 1) % kSeen].va; if (g_blocks.count(va) || g_blocks.count(va | kFpFlags)) add(va); }
   // return addresses into JIT code that are still on the guest stack
   std::vector<u64> rets;
   if (greadable(guestSp) && greadable(guestSp + 1023))
@@ -281,18 +290,19 @@ void dbt_names(u64 guestSp, u64 obj) {
   }
 }
 
-extern "C" void rt_dispatch(Ctx* c, u64 va) {
+extern "C" void rt_dispatch(Ctx* c, u64 key) {
+  const u64 va = key & ~kFpFlags;
   HostScope host(&self()->park);  // declared before the lock: a suspended thread never waits while holding it
   const auto* r = c->gpr;
   g_seen[g_seenPos.fetch_add(1) % kSeen] = {va, r[0], r[1], r[2], r[3], r[4], r[6], r[7], r[8], r[9], r[13], r[14], r[15], self()->id};
   static int logged = 0;
   if (cfg.trace && logged < 60 && va >= 0x1444e0000ull) { logged++; rlog("dispatch %llx rsp=%llx rbp=%llx rax=%llx lr=%llx", (unsigned long long)va, (unsigned long long)c->gpr[4], (unsigned long long)c->gpr[5], (unsigned long long)c->gpr[0], (unsigned long long)(c->lr)); }
   if (u64 t = rt_static_target(va)) { c->skip = t; return; }  // code that was translated in advance, and the import thunks
-  Cached& slot = cacheSlot(va);
-  if (slot.va == va && slot.b && unchanged(*slot.b)) { c->skip = (u64)slot.b->code; return; }
+  Cached& slot = cacheSlot(key);
+  if (slot.va == key && slot.b && unchanged(*slot.b)) { c->skip = (u64)slot.b->code; return; }
   std::lock_guard<std::mutex> l(g_dm);
-  auto it = g_blocks.find(va);
-  if (it != g_blocks.end() && unchanged(*it->second)) { slot = {va, it->second}; c->skip = (u64)it->second->code; return; }
+  auto it = g_blocks.find(key);
+  if (it != g_blocks.end() && unchanged(*it->second)) { slot = {key, it->second}; c->skip = (u64)it->second->code; return; }
   if (it != g_blocks.end()) g_nRetranslated++;
   if (va < Recomp::BASE) {
     u64* sp = (u64*)c->gpr[4];
@@ -300,16 +310,16 @@ extern "C" void rt_dispatch(Ctx* c, u64 va) {
     rlog("rbp=%llx", (unsigned long long)c->gpr[5]);
     fatal("jump to bad address %llx", (unsigned long long)va);
   }
-  const Block* b = new Block(build(va));
+  const Block* b = new Block(build(key));
   g_nBlocks++;
   if (cfg.trace && (g_nBlocks % 2000) == 0) rlog("run-time translation: %llu blocks, %llu translated again", (unsigned long long)g_nBlocks, (unsigned long long)g_nRetranslated);
   c->skip = (u64)b->code;
-  g_blocks[va] = b;
-  slot = {va, b};
+  g_blocks[key] = b;
+  slot = {key, b};
 }
 
 // for crash reports: the guest address of the block that contains a host address
 u64 dbt_guest_of(u64 hostPc, u64* blockVa) {
-  for (auto& kv : g_blocks) if (hostPc >= (u64)kv.second->code && hostPc < (u64)kv.second->code + kv.second->bytes) { if (blockVa) *blockVa = kv.first; std::string s; char b[8]; for (u8 c : kv.second->src) { snprintf(b, sizeof b, "%02x", c); s += b; } rlog("block bytes: %s", s.c_str()); return kv.first; }
+  for (auto& kv : g_blocks) if (hostPc >= (u64)kv.second->code && hostPc < (u64)kv.second->code + kv.second->bytes) { if (blockVa) *blockVa = kv.first & ~kFpFlags; std::string s; char b[8]; for (u8 c : kv.second->src) { snprintf(b, sizeof b, "%02x", c); s += b; } rlog("block bytes: %s", s.c_str()); return kv.first & ~kFpFlags; }
   return 0;
 }
