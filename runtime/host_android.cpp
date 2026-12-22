@@ -79,20 +79,13 @@ static u32 guestOf(u64 pc) {
   return va;
 }
 const char* rt_vulkan_call();  // rt_vulkan.cpp
-static void dumpGuest(const char* what, u64 at, int n) {
-  if (!greadable(at) || !greadable(at + n - 1)) { rlog("%s at %llx: not readable", what, (unsigned long long)at); return; }
-  std::string h; char t[4];
-  for (int k = 0; k < n; k++) { snprintf(t, sizeof t, "%02x", ((const u8*)at)[k]); h += t; }
-  rlog("%s at %llx: %s", what, (unsigned long long)at, h.c_str());
-}
 // In translated code the guest registers live in x0-x15 (x4 is the guest stack pointer).
-static void dumpCrash(const mcontext_t& m, u64 blockVa) {
+static void dumpCrash(const mcontext_t& m) {
   static const char* n[16] = {"rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"};
   for (int k = 0; k < 16; k += 4)
     rlog("%s=%llx %s=%llx %s=%llx %s=%llx", n[k], (unsigned long long)m.regs[k], n[k + 1], (unsigned long long)m.regs[k + 1], n[k + 2], (unsigned long long)m.regs[k + 2], n[k + 3], (unsigned long long)m.regs[k + 3]);
   rlog("host x16=%llx x17=%llx x19=%llx lr=%llx insn=%08x", (unsigned long long)m.regs[16], (unsigned long long)m.regs[17], (unsigned long long)m.regs[19], (unsigned long long)m.regs[30], *(const u32*)m.pc);
   dbt_history();
-  if (blockVa) dumpGuest("code before the block", blockVa - 96, 96);
   u64 sp = m.regs[4];
   if (greadable(sp) && greadable(sp + 127))
     for (int k = 0; k < 16; k += 4) rlog("stack+%x: %llx %llx %llx %llx", k * 8, (unsigned long long)((u64*)sp)[k], (unsigned long long)((u64*)sp)[k + 1], (unsigned long long)((u64*)sp)[k + 2], (unsigned long long)((u64*)sp)[k + 3]);
@@ -106,7 +99,7 @@ static void onSignal(int s, siginfo_t* i, void* u) {
   u64 bv = 0;
   if (!g && dbt_guest_of(m.pc, &bv)) rlog("crash in run-time translated code of the block at guest %llx", (unsigned long long)bv);
   rlog("CRASH signal %d code %d address %p pc %llx guest code %x (called from %x)", s, i->si_code, i->si_addr, (unsigned long long)m.pc, g, guestOf(m.regs[30]));
-  if (bv) dumpCrash(m, bv);  // after the line above, so that it is in the log even if this fails
+  if (bv) dumpCrash(m);  // after the line above, so that it is in the log even if this fails
   _exit(139);
 }
 

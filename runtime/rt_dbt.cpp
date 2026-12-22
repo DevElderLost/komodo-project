@@ -151,21 +151,36 @@ static Block build(u64 va) {
 }
 
 // the last blocks asked for, for crash reports: shows where the code came from and where a register went bad
-struct Seen { u64 va, rax, r14, rsp; u32 tid; };
-static Seen g_seen[32];
+struct Seen { u64 va, rax, rcx, rdx, rbx, rsp, rsi, rdi, r8, r9, r13, r14, r15; u32 tid; };
+enum { kSeen = 96 };
+static Seen g_seen[kSeen];
 static std::atomic<u32> g_seenPos{0};
 void dbt_history() {
-  u32 end = g_seenPos.load();
-  for (u32 i = end > 32 ? end - 32 : 0; i < end; i++) {
-    const Seen& s = g_seen[i % 32];
-    rlog("dispatch: thread %u block %llx rax=%llx r14=%llx rsp=%llx", s.tid, (unsigned long long)s.va, (unsigned long long)s.rax, (unsigned long long)s.r14, (unsigned long long)s.rsp);
+  typedef unsigned long long U;
+  u32 end = g_seenPos.load(), begin = end > kSeen ? end - kSeen : 0;
+  for (u32 i = begin; i < end; i++) {
+    const Seen& s = g_seen[i % kSeen];
+    rlog("dispatch: t%u %llx ax=%llx cx=%llx dx=%llx bx=%llx sp=%llx si=%llx di=%llx r8=%llx r9=%llx r13=%llx r14=%llx r15=%llx",
+         s.tid, (U)s.va, (U)s.rax, (U)s.rcx, (U)s.rdx, (U)s.rbx, (U)s.rsp, (U)s.rsi, (U)s.rdi, (U)s.r8, (U)s.r9, (U)s.r13, (U)s.r14, (U)s.r15);
+  }
+  // The x86 bytes of those blocks, from the copies kept here (Mono's code memory is outside what greadable() knows)
+  for (u32 i = begin; i < end; i++) {
+    u64 va = g_seen[i % kSeen].va;
+    bool done = false;
+    for (u32 k = begin; k < i; k++) if (g_seen[k % kSeen].va == va) done = true;
+    auto it = done ? g_blocks.end() : g_blocks.find(va);
+    if (it == g_blocks.end()) continue;
+    std::string h; char t[4];
+    for (u8 c : it->second.src) { snprintf(t, sizeof t, "%02x", c); h += t; }
+    rlog("x86 %llx: %s", (U)va, h.c_str());
   }
 }
 
 u64 rt_static_target(u64 va);
 extern "C" void rt_dispatch(Ctx* c, u64 va) {
   HostScope host(&self()->park);  // declared before the lock: a suspended thread never waits while holding it
-  g_seen[g_seenPos.fetch_add(1) % 32] = {va, c->gpr[0], c->gpr[14], c->gpr[4], self()->id};
+  const auto* r = c->gpr;
+  g_seen[g_seenPos.fetch_add(1) % kSeen] = {va, r[0], r[1], r[2], r[3], r[4], r[6], r[7], r[8], r[9], r[13], r[14], r[15], self()->id};
   static int logged = 0;
   if (cfg.trace && logged < 60 && va >= 0x1444e0000ull) { logged++; rlog("dispatch %llx rsp=%llx rbp=%llx rax=%llx lr=%llx", (unsigned long long)va, (unsigned long long)c->gpr[4], (unsigned long long)c->gpr[5], (unsigned long long)c->gpr[0], (unsigned long long)(c->lr)); }
   if (u64 t = rt_static_target(va)) { c->skip = t; return; }  // code that was translated in advance, and the import thunks
