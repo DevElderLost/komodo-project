@@ -264,8 +264,8 @@ static u64 loadImage(const std::string& winPath) {
 }
 
 static void reg_win2();
-extern void (*rt_on_oom)();
-static void dumpReads();
+extern void (*rt_on_oom)(size_t);
+static void dumpReads(size_t);
 void reg_win() {
   rt_on_oom = dumpReads;
   reg_win2();
@@ -459,19 +459,58 @@ static u32 winError(int e) { return e == ENOENT ? 2 : e == EEXIST ? 183 : e == E
 struct ReadNote { const char* path; long long at; u32 asked; long got; unsigned char head[16]; };
 static ReadNote g_reads[24];
 static std::atomic<unsigned> g_readCount{0};
+// the same per thread: streaming on other threads (sound banks) pushes the crashing thread's reads out of g_reads
+static thread_local ReadNote t_reads[12];
+static thread_local unsigned t_readCount;
 static void noteRead(const char* path, long long at, u32 asked, long got, const void* b) {
   ReadNote& r = g_reads[g_readCount++ % 24];
   r = {path, at, asked, got, {0}};
   if (got > 0) memcpy(r.head, b, got < 16 ? got : 16);
+  t_reads[t_readCount++ % 12] = r;
 }
-static void dumpReads() {
-  unsigned end = g_readCount, start = end > 24 ? end - 24 : 0;
-  for (unsigned i = start; i < end; i++) {
-    ReadNote& r = g_reads[i % 24];
-    char hex[40] = {0};
-    for (int k = 0; k < 16; k++) snprintf(hex + 2 * k, 3, "%02x", r.head[k]);
-    rlog("read: %s at %lld, asked %u, got %ld, starts %s", r.path, r.at, r.asked, r.got, hex);
+static void printRead(const char* tag, const ReadNote& r) {
+  char hex[40] = {0};
+  for (int k = 0; k < 16; k++) snprintf(hex + 2 * k, 3, "%02x", r.head[k]);
+  rlog("%s: %s at %lld, asked %u, got %ld, starts %s", tag, r.path, r.at, r.asked, r.got, hex);
+}
+// Where did the size come from? Looks for a 32-bit value just below it, behind every pointer on the guest stack
+// (a reader's cursor points right after what it has read), and prints the bytes around it.
+// /proc/self/mem: a stack word that is no pointer gives a read error instead of a crash.
+static void dumpSource(size_t n) {
+  if (n > 0xFFFFFFFFu) return;
+  int mem = open("/proc/self/mem", O_RDONLY);
+  if (mem < 0) return;
+  Thread* t = self();
+  u64 top = (u64)t->stack + (2 << 20), seen[8];
+  int hits = 0;
+  for (u64 sp = t->ctx->gpr[4] & ~7ull; sp >= (u64)t->stack && sp < top && hits < 8; sp += 8) {
+    u64 p = *(u64*)sp;
+    unsigned char b[256];
+    if (p < 0x10000 || pread(mem, b, sizeof b, (off_t)(p - 192)) != (ssize_t)sizeof b) continue;
+    for (int i = 0; i + 4 <= (int)sizeof b && hits < 8; i++) {
+      u32 v; memcpy(&v, b + i, 4);
+      if (v > n || n - v > 64) continue;
+      u64 at = p - 192 + i;
+      bool old = false;
+      for (int k = 0; k < hits; k++) old |= seen[k] == at;
+      if (old) continue;
+      seen[hits++] = at;
+      int from = i > 64 ? i - 64 : 0, to = i + 32 < 256 ? i + 32 : 256;
+      char hex[200] = {0}, txt[100] = {0};
+      for (int k = from; k < to; k++) { snprintf(hex + 2 * (k - from), 3, "%02x", b[k]); txt[k - from] = b[k] >= 32 && b[k] < 127 ? b[k] : '.'; }
+      rlog("source: %x at %llx (pointer at stack+%llx, value at byte %d of this dump)", v, (unsigned long long)at, (unsigned long long)(sp - t->ctx->gpr[4]), i - from);
+      rlog("source hex: %s", hex);
+      rlog("source txt: %s", txt);
+    }
   }
+  if (!hits) rlog("source: no value near %zx behind the stack pointers", n);
+  close(mem);
+}
+static void dumpReads(size_t n) {
+  unsigned end = g_readCount, start = end > 24 ? end - 24 : 0;
+  for (unsigned i = start; i < end; i++) printRead("read", g_reads[i % 24]);
+  for (unsigned i = t_readCount > 12 ? t_readCount - 12 : 0; i < t_readCount; i++) printRead("read by crashing thread", t_reads[i % 12]);
+  dumpSource(n);
 }
 // What Unity does inside its asset cache, in order: a bundle that does not load from there was lost on one of these steps.
 static void cacheTrace(const char* op, const std::string& host, int result) {
