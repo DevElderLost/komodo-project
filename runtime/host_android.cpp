@@ -115,6 +115,8 @@ static void* gameMain(void* p) {
     g_rec.translate();
     rlog("translation: %s", g_rec.saveCache(cache) ? "cache saved" : "cache NOT saved");
   }
+  // x86 instructions without a translation; the game stops when it reaches one of them
+  for (auto& m : g_rec.st.missing) rlog("translation: not supported: %s (%d)", m.first.c_str(), (int)m.second);
   if (!rt_start(g_rec, err)) rlog("start failed: %s", err.c_str());
   return nullptr;
 }

@@ -236,8 +236,9 @@ void Emit::vecinsn() {
       a.vmov(vec(o[0]), 18);
       break;
     }
-    I(CVTTPD2DQ): {
+    I(CVTPD2DQ): I(CVTTPD2DQ): {
       int s = vs(o[1], 4, 17);
+      if (M == ZYDIS_MNEMONIC_CVTPD2DQ) { a.v3(0x4E618800u, 17, s); s = 17; }  // frintn v17.2d: round to nearest even, then as below
       a.movi(1, S0, 0x41E0000000000000ull); a.v3(0x4E080C00u, 18, S0);
       a.v3(0x6EE0E400u, 18, 18, s);
       a.v3(0x4EE1B800u, 16, s);
