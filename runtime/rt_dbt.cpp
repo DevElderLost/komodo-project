@@ -106,8 +106,10 @@ static Block build(u64 key) {
       u32 k = 8 + (x.i.operand_count_visible ? (u32)x.o[0].imm.value.u : 0);
       if (k >= 4096) fatal("run-time translation: ret %u", k);
       // Every call leaves a host frame {lr, guest return address}. A normal return finds its own address in the top frame and returns with lr.
-      // Mono's trampolines pop or replace the return address and jump or "return" into the compiled method: then the frames of the skipped calls are
+      // Mono's trampolines and its exception handling (restore_context) leave frames behind: then the frames of the skipped calls are
       // dropped down to the one whose address is being returned to, lr comes from that frame, and the address is dispatched like a jump.
+      // The search has no depth limit (an exception can skip any number of frames). It ends at the frame {lr, 0} that enter() pushes.
+      // Giving up early would leave stale frames and a stale lr, and the next ret of translated-in-advance code would use them.
       A.lsi(3, 0, 1, T1, RSP, 0, 0);
       A.addsubi(1, 0, 0, RSP, RSP, k);
       A.lsu(3, 0, 1, S0, 31, 8);
@@ -116,14 +118,14 @@ static Block build(u64 key) {
       A.w(0xD65F03C0u);
       A.here(ne);
       A.addsubi(1, 0, 0, T0, 31, 0);       // walk the frames
-      A.movi(0, S1, 24);
       size_t loop = A.pos();
       A.lsu(3, 0, 1, S0, T0, 8);
       A.addsub(1, 1, 1, 31, T1, S0);
       size_t found = A.bc(EQ);
+      size_t bottom = A.cbz(1, 0, S0);
       A.addsubi(1, 0, 0, T0, T0, 16);
-      A.addsubi(0, 1, 1, S1, S1, 1);
-      A.patch(A.bc(NE), loop);
+      A.patch(A.b(), loop);
+      A.here(bottom);
       toStub(dispatch, false);              // not found: a plain jump
       A.here(found);
       A.lsu(3, 0, 1, LR, T0, 0);
