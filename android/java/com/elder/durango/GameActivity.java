@@ -97,7 +97,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
   };
 
   @Override public void surfaceCreated(SurfaceHolder h) {
-    if (started) return;
+    if (started) { Runner.surface(h.getSurface()); return; }
     started = true;
     String dir = getIntent().getStringExtra("dir");
     File files = getExternalFilesDir(null) != null ? getExternalFilesDir(null) : getFilesDir();
@@ -144,5 +144,5 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
   }
 
   @Override public void surfaceChanged(SurfaceHolder h, int f, int w, int hh) {}
-  @Override public void surfaceDestroyed(SurfaceHolder h) {}
+  @Override public void surfaceDestroyed(SurfaceHolder h) { if (started) Runner.surface(null); }
 }

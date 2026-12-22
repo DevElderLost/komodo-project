@@ -5,6 +5,8 @@
 #include <android/native_window.h>
 #include <android/native_window_jni.h>
 #include <atomic>
+#include <condition_variable>
+#include <mutex>
 #include <adrenotools/driver.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -35,7 +37,10 @@ void reg_audio();
 
 static Recomp g_rec;
 static u8* g_codeAt; static size_t g_codeLen;
-static ANativeWindow* g_window;
+static ANativeWindow* g_window;  // guarded by g_windowMutex: Android takes the surface away and hands out a new one
+static std::mutex g_windowMutex;
+static std::condition_variable g_windowCv;
+static u32 g_windowGen;          // goes up with every new window
 static void* g_vk;
 static FILE* g_logFile;
 static std::string g_hookDir, g_driverDir, g_driverName;  // a custom Vulkan driver (Turnip), see GameActivity
@@ -78,7 +83,18 @@ void* host_vulkan_proc(const char* name, u64 instance) {
   void* f = gipa(instance, name);
   return f ? f : dlsym(g_vk, name);
 }
-u64 host_native_window() { return (u64)g_window; }
+u64 host_native_window() { std::lock_guard<std::mutex> l(g_windowMutex); return (u64)g_window; }
+u32 host_window_generation() { std::lock_guard<std::mutex> l(g_windowMutex); return g_windowGen; }
+// blocks while the app has no surface (in the background, screen off), so that rendering pauses instead of failing
+u64 host_wait_window() {
+  std::unique_lock<std::mutex> l(g_windowMutex);
+  if (!g_window) {
+    rlog("surface: none, rendering waits");
+    g_windowCv.wait(l, [] { return g_window != nullptr; });
+    rlog("surface: back, rendering goes on");
+  }
+  return (u64)g_window;
+}
 
 static u32 guestOf(u64 pc) {
   if (!g_codeAt || pc < (u64)g_codeAt || pc >= (u64)g_codeAt + g_codeLen) return 0;
@@ -171,6 +187,18 @@ static void* gameMain(void* p) {
 void rt_touch(int phase, int id, float x, float y);  // rt_user.cpp
 extern "C" JNIEXPORT void JNICALL Java_com_elder_durango_Runner_touch(JNIEnv*, jclass, jint phase, jint id, jfloat x, jfloat y) { rt_touch(phase, id, x, y); }
 
+extern "C" JNIEXPORT void JNICALL Java_com_elder_durango_Runner_surface(JNIEnv* e, jclass, jobject surface) {
+  ANativeWindow* w = surface ? ANativeWindow_fromSurface(e, surface) : nullptr;
+  ANativeWindow* old;
+  {
+    std::lock_guard<std::mutex> l(g_windowMutex);
+    old = g_window; g_window = w;
+    if (w) g_windowGen++;
+  }
+  g_windowCv.notify_all();
+  if (old) ANativeWindow_release(old);  // a VkSurfaceKHR made from it keeps its own reference
+  rlog("surface: %s", w ? "created" : "destroyed");
+}
 extern "C" JNIEXPORT void JNICALL Java_com_elder_durango_Runner_start(JNIEnv* e, jclass, jstring game, jstring save, jstring files, jobject surface, jboolean trace, jstring hookDir, jstring driverDir, jstring driverName, jstring mode) {
   auto s = [&](jstring j) { const char* c = e->GetStringUTFChars(j, nullptr); std::string r = c; e->ReleaseStringUTFChars(j, c); return r; };
   Start* st = new Start{s(game), s(save), s(files), (bool)trace, s(mode)};

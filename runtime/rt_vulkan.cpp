@@ -1,6 +1,7 @@
 // Vulkan for DXVK: "vulkan-1.dll" is the phone's own libvulkan.so. Every vk function that DXVK asks for gets a thunk (names in dynamic_imports.txt);
 // the thunk calls the host function with the first twelve arguments. The Win32 parts become their Android counterparts.
 #include "rt.h"
+#include <atomic>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -8,7 +9,8 @@
 #include <vector>
 
 void* host_vulkan_proc(const char* name, u64 instance);  // host: the function from libvulkan.so, or null
-u64 host_native_window();                                // host: ANativeWindow*, or 0
+u64 host_wait_window();                                  // host: ANativeWindow*, waits while there is none; 0 without a screen
+u32 host_window_generation();                            // host: changes with every new window
 
 static u64 g_instance, g_device;
 static thread_local const char* t_vkCall;  // the Vulkan function this thread is in, for crash reports
@@ -17,6 +19,16 @@ static std::mutex g_fnMutex;
 static std::unordered_map<std::string, void*> g_fnCache;
 typedef u64 (*Fn12)(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64);
 static const int32_t VK_ERROR_INIT = -3;
+static const int32_t VK_SURFACE_LOST = -1000000000;
+static std::atomic<u32> g_surfaceGen;  // the window that the newest VkSurfaceKHR was made from
+
+// The surface belongs to a window that Android has destroyed: SURFACE_LOST makes DXVK build a new surface and swap chain.
+static bool surfaceStale() { host_wait_window(); return host_window_generation() != g_surfaceGen.load(); }
+// DXVK throws a C++ exception when it cannot rebuild a swap chain, and this runtime cannot unwind one, so say why first.
+static void logFailure(const char* name, int32_t r) {
+  static std::atomic<int> n{0};
+  if (r < 0 && n++ < 40) rlog("vulkan: %s failed with %d", name, r);
+}
 
 // Device functions come from vkGetDeviceProcAddr: the pointer that Android's loader hands out through the instance can end in a
 // call to address 0 for extension functions. A missing EXT / KHR name falls back to the core name (same arguments).
@@ -195,17 +207,24 @@ void reg_vulkan() {
   });
   raw("vkCreateWin32SurfaceKHR", [](Ctx* c) {
     void* f = hostFn("vkCreateAndroidSurfaceKHR");
-    u64 win = host_native_window();
+    u64 win = host_wait_window();
+    u32 gen = host_window_generation();
     if (!f || !win) { rlog("vulkan: no surface (function %p, window %llx)", f, (unsigned long long)win); c->gpr[0] = (u32)VK_ERROR_INIT; return; }
     struct { u32 sType; u32 pad; u64 pNext; u32 flags; u32 pad2; u64 window; } ci = {1000008000u, 0, 0, 0, 0, win};  // VkAndroidSurfaceCreateInfoKHR
-    c->gpr[0] = (u32)((u64(*)(u64, u64, u64, u64))f)(getArg<u64>(c, 0), (u64)&ci, getArg<u64>(c, 2), getArg<u64>(c, 3));
+    int32_t r = (int32_t)((u64(*)(u64, u64, u64, u64))f)(getArg<u64>(c, 0), (u64)&ci, getArg<u64>(c, 2), getArg<u64>(c, 3));
+    if (r == 0) g_surfaceGen = gen;
+    logFailure("vkCreateAndroidSurfaceKHR", r);
+    c->gpr[0] = (u32)r;
   });
   // Android answers SUBOPTIMAL (1000001003) for as long as the screen is rotated against the panel. DXVK rebuilds the whole
   // swap chain every time it sees that, so it is told that all is well. Real errors (out of date) pass through.
   for (const char* name : {"vkAcquireNextImageKHR", "vkAcquireNextImage2KHR", "vkQueuePresentKHR"})
     raw(name, [name](Ctx* c) {
       const u8* info = getArg<const u8*>(c, 1);
+      // only acquire is answered here: a present must reach the driver, or its semaphores are never waited on
+      if (strcmp(name, "vkQueuePresentKHR") && surfaceStale()) { c->gpr[0] = (u32)VK_SURFACE_LOST; return; }
       forward(c, name);
+      logFailure(name, (int32_t)c->gpr[0]);
       if ((int32_t)c->gpr[0] == 1000001003) c->gpr[0] = 0;
       if (!strcmp(name, "vkQueuePresentKHR") && info) {
         int32_t* each = *(int32_t* const*)(info + 56);
@@ -213,6 +232,17 @@ void reg_vulkan() {
         if (each) for (u32 i = 0; i < n; i++) if (each[i] == 1000001003) each[i] = 0;
       }
     });
+  for (const char* name : {"vkGetPhysicalDeviceSurfaceCapabilitiesKHR", "vkGetPhysicalDeviceSurfaceCapabilities2KHR"})
+    raw(name, [name](Ctx* c) {
+      if (surfaceStale()) { c->gpr[0] = (u32)VK_SURFACE_LOST; return; }
+      forward(c, name);
+      logFailure(name, (int32_t)c->gpr[0]);
+    });
+  raw("vkCreateSwapchainKHR", [](Ctx* c) {
+    host_wait_window();
+    forward(c, "vkCreateSwapchainKHR");
+    logFailure("vkCreateSwapchainKHR", (int32_t)c->gpr[0]);
+  });
   raw("vkGetPhysicalDeviceWin32PresentationSupportKHR", [](Ctx* c) { c->gpr[0] = 1; });
   // floating point arguments arrive in XMM registers on Windows
   raw("vkCmdSetLineWidth", [](Ctx* c) { if (void* f = hostFn("vkCmdSetLineWidth")) ((void (*)(u64, float))f)(getArg<u64>(c, 0), getArg<float>(c, 1)); });
