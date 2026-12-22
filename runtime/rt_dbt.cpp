@@ -151,6 +151,7 @@ static Block build(u64 va) {
 
 u64 rt_static_target(u64 va);
 extern "C" void rt_dispatch(Ctx* c, u64 va) {
+  HostScope host(&self()->park);  // declared before the lock: a suspended thread never waits while holding it
   static int logged = 0;
   if (cfg.trace && logged < 60 && va >= 0x1444e0000ull) { logged++; rlog("dispatch %llx rsp=%llx rbp=%llx rax=%llx lr=%llx", (unsigned long long)va, (unsigned long long)c->gpr[4], (unsigned long long)c->gpr[5], (unsigned long long)c->gpr[0], (unsigned long long)(c->lr)); }
   if (u64 t = rt_static_target(va)) { c->skip = t; return; }  // code that was translated in advance, and the import thunks

@@ -1,6 +1,7 @@
 // Runtime that stands in for Windows underneath the translated game. Shared by the PC test host and the Android app.
 #pragma once
 #include "../recomp/recomp.h"
+#include "rt_suspend.h"
 #include <cstdint>
 #include <cstring>
 #include <functional>
@@ -40,7 +41,7 @@ extern "C" void rt_hostcall(Ctx* c, u32 index);
 extern "C" void rt_trap(Ctx* c, u64 guestAddr);
 
 // guest threads and calls
-struct Thread { Ctx* ctx; int depth; u32 id; u8* stack; u8* teb; int err; };
+struct Thread { Ctx* ctx; int depth; u32 id; u8* stack; u8* teb; int err; Park park; void* obj; };
 Thread* self();  // attaches the calling host thread when needed
 u64 guest_call(u64 va, std::initializer_list<u64> args = {});
 u64 rva(u64 va);

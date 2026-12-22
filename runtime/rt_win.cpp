@@ -7,6 +7,8 @@
 #include <cerrno>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <dirent.h>
+#include <fnmatch.h>
 #include <ctime>
 #include <cstdio>
 #include <cstdlib>
@@ -91,6 +93,7 @@ struct Obj {
   long count = 0, maxCount = 0;
   u32 exitCode = 0;
   int fd = -1;
+  Thread* th = nullptr;  // kind 3, once the thread runs
 };
 static std::mutex g_hm;
 static std::map<u64, Obj*> g_handles;
@@ -154,11 +157,26 @@ struct ThreadStart { u64 fn, arg; Obj* o; };
 static void* threadMain(void* p) {
   ThreadStart* t = (ThreadStart*)p;
   { std::unique_lock<std::mutex> l(t->o->m); t->o->cv.wait(l, [&] { return t->o->maxCount == 0; }); }  // maxCount 1: created suspended
+  Thread* me = self();
+  {  // publish the thread; a SuspendThread that came before this point is counted in maxCount
+    std::unique_lock<std::mutex> l(t->o->m);
+    t->o->th = me; me->obj = t->o;
+    t->o->cv.wait(l, [&] { return t->o->maxCount == 0; });
+  }
   u32 code = (u32)guest_call(t->fn, {t->arg});
+  park_detach(&me->park);
   { std::lock_guard<std::mutex> l(t->o->m); t->o->exitCode = code; t->o->sig = true; }
   t->o->cv.notify_all();
   delete t;
   return nullptr;
+}
+// the thread behind a handle, or nullptr
+static Thread* threadOf(u64 h) {
+  if (h == ~1ull) return self();
+  Obj* o = getObj(h);
+  if (!o || o->kind != 3) return nullptr;
+  std::lock_guard<std::mutex> l(o->m);
+  return o->th;
 }
 static std::atomic<u32> g_tlsNext{0}, g_flsNext{0};
 static thread_local u64 t_fls[4096];
@@ -408,8 +426,41 @@ static void reg_win2() {
   });
   DEF("TryAcquireSRWLockExclusive", [](u64 p) -> u8 { return lockOf(p)->try_lock(); });
   DEF("TryAcquireSRWLockShared", [](u64 p) -> u8 { return lockOf(p)->try_lock(); });
-  DEF("ResumeThread", [](u64 h) -> u32 { Obj* o = getObj(h); if (!o) return 0xFFFFFFFFu; u32 prev; { std::lock_guard<std::mutex> l(o->m); prev = (u32)o->maxCount; o->maxCount = 0; } o->cv.notify_all(); return prev; });
-  DEF("SuspendThread", [](u64) -> u32 { return 0; });
+  DEF("ResumeThread", [](u64 h) -> u32 {
+    Thread* t = nullptr;
+    if (h == ~1ull) t = self();
+    else {
+      Obj* o = getObj(h); if (!o || o->kind != 3) return 0xFFFFFFFFu;
+      std::unique_lock<std::mutex> l(o->m);
+      if (o->maxCount > 0) { u32 prev = (u32)o->maxCount--; l.unlock(); o->cv.notify_all(); return prev; }
+      t = o->th;
+    }
+    return t ? (u32)park_resume(&t->park) : 0;
+  });
+  DEF("SuspendThread", [](u64 h) -> u32 {
+    Thread* t = nullptr;
+    if (h == ~1ull) t = self();
+    else {
+      Obj* o = getObj(h); if (!o || o->kind != 3) { self()->err = 6; return 0xFFFFFFFFu; }
+      std::lock_guard<std::mutex> l(o->m);
+      if (o->sig) { self()->err = 5; return 0xFFFFFFFFu; }
+      if (!o->th || o->maxCount > 0) return (u32)o->maxCount++;  // not started yet
+      t = o->th;
+    }
+    int prev = park_suspend(&t->park);
+    if (prev < 0) self()->err = 5;
+    return (u32)prev;
+  });
+  // x64 CONTEXT: Rax..R15 at 0x78 in the order of Ctx::gpr, Rip at 0xF8
+  DEF("GetThreadContext", [](u64 h, u8* out) -> int {
+    Thread* t = threadOf(h);
+    if (!t || !out || (t != self() && t->park.count.load() <= 0)) { self()->err = 5; return 0; }
+    memcpy(out + 0x78, t->ctx->gpr, 16 * 8);
+    u64 sp = t->ctx->gpr[4], ip = 0;
+    if (t->park.inHost.load() && sp >= (u64)t->stack && sp < (u64)t->stack + (2 << 20)) ip = *(u64*)sp;
+    *(u64*)(out + 0xF8) = ip;
+    return 1;
+  });
   DEF("AreFileApisANSI", []() -> int { return 1; });
   DEF("AllocateLocallyUniqueId", [](u64* id) -> int { static std::atomic<u64> n{1000}; id[0] = n++; return 1; });
   DEF("VerSetConditionMask", [](u64 m, u32 t, u8 c) -> u64 { return m | ((u64)c << ((t & 0x1f) % 8 * 3)); });
@@ -505,7 +556,11 @@ static void reg_win2() {
   DEF("SetThreadErrorMode", [](u32, u32*) -> int { return 1; });
   DEF("OutputDebugStringA", [](const char* s) { if (cfg.trace) rlog("debug: %s", s); });
   DEF("OutputDebugStringW", [](const u16* s) { if (cfg.trace) rlog("debug: %s", narrow(s).c_str()); });
-  DEF("DuplicateHandle", [](u64, u64 h, u64, u64* out, u32, int, u32) -> int { if (h == ~1ull || h == ~0ull) { Obj* o = new Obj; o->kind = 3; h = newHandle(o); } if (out) *out = h; return 1; });
+  DEF("DuplicateHandle", [](u64, u64 h, u64, u64* out, u32, int, u32) -> int { if (h == ~1ull) {
+      Thread* t = self();
+      if (!t->obj) { Obj* o = new Obj; o->kind = 3; o->th = t; t->obj = o; }
+      h = newHandle((Obj*)t->obj);
+    } else if (h == ~0ull) { Obj* o = new Obj; o->kind = 3; h = newHandle(o); } if (out) *out = h; return 1; });
   // process and environment
   static const char kCmd[] = "DurangoV2.exe";
   DEF("GetCommandLineA", []() -> const char* { return gstr(kCmd); });
@@ -607,7 +662,48 @@ static void reg_win2() {
   DEF("DeleteFileA", [](const char* p) -> int { return unlink(hostPath(p).c_str()) == 0; });
   DEF("DeleteFileW", [](const u16* p) -> int { return unlink(hostPath(narrow(p).c_str()).c_str()) == 0; });
   DEF("MoveFileExW", [](const u16* a, const u16* b, u32) -> int { return rename(hostPath(narrow(a).c_str()).c_str(), hostPath(narrow(b).c_str()).c_str()) == 0; });
-  DEF("FindClose", [](u64) -> int { return 1; });
+  // directory search. WIN32_FIND_DATAW: attributes 0, times 4/12/20, size 28/32, name 44 (260 chars), 592 bytes
+  static std::mutex findM; static std::map<u64, std::pair<std::vector<std::string>, size_t>> finds; static u64 findNext = 0x70000000;
+  static auto fill = [](const std::string& path, u8* d) {
+    struct stat st{}; stat(path.c_str(), &st);
+    memset(d, 0, 592);
+    *(u32*)d = S_ISDIR(st.st_mode) ? 0x10 : 0x80;
+    u64 ft = toFiletime(st.st_mtime);
+    for (int o : {4, 12, 20}) memcpy(d + o, &ft, 8);
+    *(u32*)(d + 28) = (u32)((u64)st.st_size >> 32); *(u32*)(d + 32) = (u32)st.st_size;
+    std::string n = path.substr(path.find_last_of('/') + 1);
+    auto w = widen(n.c_str(), n.size());
+    memcpy(d + 44, w.data(), std::min<size_t>(w.size(), 259) * 2);
+  };
+  static auto findFirst = [](const u16* pattern, u8* data) -> u64 {
+    std::string p = hostPath(narrow(pattern).c_str());
+    for (auto& c : p) if (c == '\\') c = '/';
+    size_t k = p.find_last_of('/');
+    std::string dir = k == std::string::npos ? "." : p.substr(0, k), mask = p.substr(k + 1);
+    if (mask == "*.*") mask = "*";
+    std::vector<std::string> hits;
+    if (DIR* dp = opendir(dir.c_str())) {
+      while (dirent* e = readdir(dp)) if (!fnmatch(mask.c_str(), e->d_name, FNM_CASEFOLD)) hits.push_back(dir + "/" + e->d_name);
+      closedir(dp);
+    }
+    if (hits.empty()) { self()->err = 2; return ~0ull; }
+    std::sort(hits.begin(), hits.end());
+    fill(hits[0], data);
+    std::lock_guard<std::mutex> l(findM);
+    finds[++findNext] = {std::move(hits), 1};
+    return findNext;
+  };
+  DEF("FindFirstFileW", [](const u16* p, u8* d) -> u64 { return findFirst(p, d); });
+  DEF("FindFirstFileExW", [](const u16* p, int, u8* d, int, void*, u32) -> u64 { return findFirst(p, d); });
+  DEF("FindNextFileW", [](u64 h, u8* d) -> int {
+    std::lock_guard<std::mutex> l(findM);
+    auto it = finds.find(h);
+    if (it == finds.end()) { self()->err = 6; return 0; }
+    if (it->second.second >= it->second.first.size()) { self()->err = 18; return 0; }  // ERROR_NO_MORE_FILES
+    fill(it->second.first[it->second.second++], d);
+    return 1;
+  });
+  DEF("FindClose", [](u64 h) -> int { std::lock_guard<std::mutex> l(findM); finds.erase(h); return 1; });
   // synchronisation, second part
   DEF("InitializeConditionVariable", [](u64 p) { *(u64*)p = 0; });
   DEF("WakeConditionVariable", [](u64) {});

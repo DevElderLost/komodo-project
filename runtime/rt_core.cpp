@@ -140,6 +140,7 @@ Thread* self() {
     *(u32*)d[2] = ix++;
   }
   Ctx* c = t->ctx;
+  park_attach(&t->park, c->gpr);
   c->teb = (u64)t->teb;
   c->imageBase = Recomp::BASE; c->codeBase = (u64)g_code; c->table = (u64)g_table;
   c->hostcall = g_hostcallAddr; c->trap = g_trapAddr; c->dispatch = (u64)rt_dispatch; c->hookOn = (u64)g_noHooks; c->skip = 0;
@@ -164,7 +165,10 @@ u64 guest_call(u64 va, std::initializer_list<u64> args) {
   *(u64*)sp = 0;
   c->gpr[4] = sp;
   t->depth++;
+  int wasHost = t->park.inHost.load();
+  park_leave_host(&t->park);
   host_run(c, va, g_code + g_table[off], t->depth);
+  t->park.inHost = wasHost;
   t->depth--;
   u64 ret = c->gpr[0];
   memcpy(c->gpr, save, sizeof save); memcpy(c->xmm, sx, sizeof sx);
@@ -204,6 +208,7 @@ void rt_where() {
   for (int i = 0; i < 256; i++) if (u32 n = g_where[i].n) { u32 m = g_where[i].imp; rlog("thread %d: %s %s from %x, %u calls", i, m >> 31 ? "inside" : "after", R->imports[m & 0x7fffffff].name.c_str(), g_where[i].from.load(), n); }
 }
 extern "C" void rt_hostcall(Ctx* c, u32 i) {
+  HostScope host(&self()->park);
   if (i >= 0x10000) { rt_emulate(c, i - 0x10000); return; }
   g_lastImport = i;
   if (i >= g_shim.size()) fatal("bad import index %u", i);
@@ -242,6 +247,11 @@ bool rt_start(Recomp& r, std::string& err) {
   host_code(code, codeLen);
   host_code_rwx(code + codeLen, dynLen);
   dbt_init(code, code + codeLen, dynLen, r);
+  {  // the stubs end with the return of enter(); everything behind it may be interrupted
+    size_t k = r.enterOff / 4;
+    while (k < r.code.size() && r.code[k] != 0xD65F03C0u) k++;
+    park_init((u64)code + (k + 1) * 4, (u64)code + codeLen + dynLen);
+  }
   g_code = code;
   reg_win(); reg_crt(); reg_shell(); reg_user(); reg_vulkan(); reg_net();
   if (rt_extra_reg) rt_extra_reg();
