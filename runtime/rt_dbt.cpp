@@ -176,6 +176,7 @@ void dbt_history() {
   }
 }
 
+u64 rt_static_target(u64 va);
 // Asks Mono itself which C# method an address of JIT code belongs to. Runs guest code from the crash handler,
 // so it comes last: everything else is already in the log if this fails.
 void dbt_names(u64 guestSp) {
@@ -198,20 +199,20 @@ void dbt_names(u64 guestSp) {
       for (u64 b : at) if (v > b - 0x2000 && v < b + 0x2000) { rets.push_back(v); break; }
     }
   for (u64 v : rets) add(v);
-  self()->ctx->gpr[4] = guestSp;  // the nested call takes its stack below the one that crashed
-  for (u64 va : at) {
-    const char* s = (const char*)guest_call(pmip, {va});
-    rlog("name %llx: %s", (U)va, s ? s : "(unknown)");
-  }
   // the code in front of each return address shows the call that was made
   for (u64 v : rets) {
     std::string h; char t[4];
     for (int k = -48; k < 0; k++) { snprintf(t, sizeof t, "%02x", ((const u8*)v)[k]); h += t; }
     rlog("call before %llx: %s", (U)v, h.c_str());
   }
+  if (!rt_static_target(pmip)) { rlog("method names: mono_pmip was not translated"); return; }
+  self()->ctx->gpr[4] = guestSp;  // the nested call takes its stack below the one that crashed
+  for (u64 va : at) {
+    const char* s = (const char*)guest_call(pmip, {va});
+    rlog("name %llx: %s", (U)va, s ? s : "(unknown)");
+  }
 }
 
-u64 rt_static_target(u64 va);
 extern "C" void rt_dispatch(Ctx* c, u64 va) {
   HostScope host(&self()->park);  // declared before the lock: a suspended thread never waits while holding it
   const auto* r = c->gpr;

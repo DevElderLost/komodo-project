@@ -157,6 +157,7 @@ void Recomp::translate() {
       if (b) { fn.push_back({m.rva + b, m.rva + e}); add(m.rva + b); }
     }
   }
+  for (auto& e : exports) add(e.second);  // GetProcAddress may ask for any of them
   std::sort(fn.begin(), fn.end(), [](const Fn& a, const Fn& b) { return a.b < b.b; });
   for (u32 r : relocs) add(rdv<u64>(image, r) - BASE);
   // MSVC switch: mov ecx,[base+idx*4+table]; add rcx,base; jmp rcx. Entries are image-relative.
