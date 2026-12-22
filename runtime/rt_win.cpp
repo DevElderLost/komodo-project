@@ -55,6 +55,8 @@ static std::vector<u16> widen(const char* s, size_t n) {
 std::string hostPath(const char* win) {
   std::string p = win;
   for (auto& c : p) if (c == '\\') c = '/';
+  // long-path prefixes (\\?\C:\... and \??\C:\...) name the same file
+  if (!p.compare(0, 4, "//?/") || !p.compare(0, 4, "/??/")) p.erase(0, 4);
   if (p.size() > 2 && p[1] == ':') {
     std::string rest = p.substr(2);
     std::string low = rest;
@@ -423,12 +425,26 @@ void reg_win() {
 
 // ---- second batch: exceptions, environment, strings, files, more synchronisation
 static int fdOf(u64 h) { if (h == 0x10) return 0; if (h == 0x14) return 1; if (h == 0x18) return 2; Obj* o = getObj(h); return o && o->kind == 4 ? o->fd : -1; }
+// A file operation that fails is silent in the game (Unity only says "failed to retrieve data"), so the log names it.
+static void fileFail(const char* op, const std::string& host) {
+  int e = errno;
+  static std::atomic<int> n{0};
+  if (n++ < 300) rlog("file: %s failed (%s): %s", op, strerror(e), host.c_str());
+  errno = e;
+}
+static u32 winError(int e) { return e == ENOENT ? 2 : e == EEXIST ? 183 : e == ENOTEMPTY ? 145 : e == EACCES || e == EPERM || e == EISDIR ? 5 : e == ENOSPC ? 112 : 3; }
 static u64 openFile(const std::string& p, u32 access, u32 share, u32 disp) {
-  int fl = (access & 0x40000000) ? ((access & 0x80000000) ? O_RDWR : O_WRONLY) : O_RDONLY;
+  // write access is also GENERIC_ALL, FILE_WRITE_DATA and FILE_APPEND_DATA, not only GENERIC_WRITE
+  bool wr = access & 0x50000006, rd = access & 0x90000001;
+  int fl = wr ? (rd ? O_RDWR : O_WRONLY) : O_RDONLY;
+  if ((access & 0x50000006) == 0x4) fl |= O_APPEND;  // append only
   switch (disp) { case 1: fl |= O_CREAT | O_EXCL; break; case 2: fl |= O_CREAT | O_TRUNC; break; case 3: break; case 4: fl |= O_CREAT; break; case 5: fl |= O_TRUNC; break; }
   std::string hp = hostPath(p.c_str());
   if (fl & O_CREAT) { size_t k = hp.find_last_of('/'); if (k != std::string::npos) { std::string d = hp.substr(0, k); for (size_t i = 1; i < d.size(); i++) if (d[i] == '/') mkdir(d.substr(0, i).c_str(), 0755); mkdir(d.c_str(), 0755); } }
   int fd = open(hp.c_str(), fl, 0644);
+  struct stat st;
+  if (fd < 0 && errno == EISDIR && disp == 3) fd = open(hp.c_str(), O_RDONLY);  // a handle to a directory
+  if (fd < 0 && (errno != ENOENT || wr) && !(stat(hp.c_str(), &st) == 0 && disp == 1)) fileFail("open", hp);
   if (fd < 0) { self()->err = errno == ENOENT ? 2 : errno == EEXIST ? 80 : errno == EACCES ? 5 : 3; if (cfg.trace) rlog("open failed: %s", hp.c_str()); return ~0ull; }
   Obj* o = new Obj; o->kind = 4; o->fd = fd;
   return newHandle(o);
@@ -746,22 +762,34 @@ static void reg_win2() {
     if (avail) *avail = (u64)v.f_bavail * v.f_frsize;
     if (total) *total = (u64)v.f_blocks * v.f_frsize;
     if (totalFree) *totalFree = (u64)v.f_bfree * v.f_frsize;
+    static std::atomic<int> n{0};
+    if (n++ < 5) rlog("disk free: %llu MB at %s", (unsigned long long)((u64)v.f_bavail * v.f_frsize >> 20), h.c_str());
     return 1;
   };
   DEF("GetDiskFreeSpaceExA", [](const char* p, u64* a, u64* t, u64* f) -> int { return diskFree(p ? p : "", a, t, f); });
   DEF("GetDiskFreeSpaceExW", [](const u16* p, u64* a, u64* t, u64* f) -> int { return diskFree(p ? narrow(p) : "", a, t, f); });
   static auto removeDir = [](const std::string& win) -> int {
     if (rmdir(hostPath(win.c_str()).c_str()) == 0) return 1;
+    if (errno != ENOENT) fileFail("remove directory", hostPath(win.c_str()));
     self()->err = errno == ENOTEMPTY || errno == EEXIST ? 145 : errno == ENOENT ? 2 : 5;
     return 0;
   };
   DEF("RemoveDirectoryA", [](const char* p) -> int { return removeDir(p); });
   DEF("RemoveDirectoryW", [](const u16* p) -> int { return removeDir(narrow(p)); });
-  DEF("DeleteFileA", [](const char* p) -> int { return unlink(hostPath(p).c_str()) == 0; });
-  DEF("DeleteFileW", [](const u16* p) -> int { return unlink(hostPath(narrow(p).c_str()).c_str()) == 0; });
+  static auto removeFile = [](const std::string& h) -> int {
+    if (unlink(h.c_str()) == 0) return 1;
+    if (errno != ENOENT) fileFail("delete", h);
+    self()->err = winError(errno);
+    return 0;
+  };
+  DEF("DeleteFileA", [](const char* p) -> int { return removeFile(hostPath(p)); });
+  DEF("DeleteFileW", [](const u16* p) -> int { return removeFile(hostPath(narrow(p).c_str())); });
   DEF("MoveFileExW", [](const u16* a, const u16* b, u32) -> int {
-    if (b && rename(hostPath(narrow(a).c_str()).c_str(), hostPath(narrow(b).c_str()).c_str()) == 0) return 1;
-    self()->err = 2; return 0;
+    if (!b) { self()->err = 2; return 0; }
+    std::string from = hostPath(narrow(a).c_str()), to = hostPath(narrow(b).c_str());
+    if (rename(from.c_str(), to.c_str()) == 0) return 1;
+    fileFail("rename", from + " -> " + to);
+    self()->err = winError(errno); return 0;
   });
   DEF("ReplaceFileW", [](const u16* dst, const u16* src, const u16* backup, u32, void*, void*) -> int {
     std::string d = hostPath(narrow(dst).c_str()), s = hostPath(narrow(src).c_str());
