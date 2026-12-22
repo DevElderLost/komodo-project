@@ -8,6 +8,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <strings.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -32,6 +33,21 @@ static void sockaddrOut(u8* o, socklen_t n) { (void)n; if (*(u16*)o == AF_INET6)
 void reg_net() {
   auto both = [](const char* name, int ord, Shim s) { raw(name, s); raw(("#" + std::to_string(ord)).c_str(), s); };
   both("socket", 23, [](Ctx* c) { int s = socket(afOf((int)getArg<u32>(c, 0)), (int)getArg<u32>(c, 1), (int)getArg<u32>(c, 2)); if (s < 0) { fail(); c->gpr[0] = INVALID; } else c->gpr[0] = (u64)s; });
+  // Mono creates its sockets with WSASocketW. Protocol info (args 3..5) is not used by it.
+  raw("WSASocketW", [](Ctx* c) {
+    int s = socket(afOf((int)getArg<u32>(c, 0)), (int)getArg<u32>(c, 1), (int)getArg<u32>(c, 2));
+    if (s < 0) { fail(); c->gpr[0] = INVALID; } else c->gpr[0] = (u64)s;
+  });
+  // PROTOENT: char* p_name, char** p_aliases, short p_proto
+  both("getprotobyname", 53, [](Ctx* c) {
+    static thread_local u8* pe = nullptr;  // in guest memory: name, aliases, number, then the empty alias list
+    if (!pe) pe = (u8*)galloc(32);
+    const char* n = getArg<const char*>(c, 0);
+    int num = !n ? -1 : !strcasecmp(n, "ip") ? 0 : !strcasecmp(n, "icmp") ? 1 : !strcasecmp(n, "tcp") ? 6 : !strcasecmp(n, "udp") ? 17 : !strcasecmp(n, "ipv6") ? 41 : -1;
+    if (num < 0) { t_err = 11004; c->gpr[0] = 0; return; }
+    memset(pe, 0, 32); *(u64*)pe = (u64)gstr(n); *(u64*)(pe + 8) = (u64)(pe + 24); *(u16*)(pe + 16) = (u16)num;
+    c->gpr[0] = (u64)pe;
+  });
   both("closesocket", 3, [](Ctx* c) { c->gpr[0] = (u32)(close((int)getArg<u64>(c, 0)) < 0 ? fail() : 0); });
   both("shutdown", 22, [](Ctx* c) { c->gpr[0] = (u32)(shutdown((int)getArg<u64>(c, 0), (int)getArg<u32>(c, 1)) < 0 ? fail() : 0); });
   both("bind", 2, [](Ctx* c) { u8 a[128]; socklen_t n = std::min<u32>(getArg<u32>(c, 2), 128); sockaddrIn(getArg<u8*>(c, 1), n, a); c->gpr[0] = (u32)(bind((int)getArg<u64>(c, 0), (sockaddr*)a, n) < 0 ? fail() : 0); });

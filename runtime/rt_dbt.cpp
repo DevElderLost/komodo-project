@@ -3,6 +3,7 @@
 // A block is checked against the bytes it was made from every time it is entered, so code that Mono patches later is translated again.
 #include "rt.h"
 #include "../recomp/emit.h"
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -149,9 +150,22 @@ static Block build(u64 va) {
   return b;
 }
 
+// the last blocks asked for, for crash reports: shows where the code came from and where a register went bad
+struct Seen { u64 va, rax, r14, rsp; u32 tid; };
+static Seen g_seen[32];
+static std::atomic<u32> g_seenPos{0};
+void dbt_history() {
+  u32 end = g_seenPos.load();
+  for (u32 i = end > 32 ? end - 32 : 0; i < end; i++) {
+    const Seen& s = g_seen[i % 32];
+    rlog("dispatch: thread %u block %llx rax=%llx r14=%llx rsp=%llx", s.tid, (unsigned long long)s.va, (unsigned long long)s.rax, (unsigned long long)s.r14, (unsigned long long)s.rsp);
+  }
+}
+
 u64 rt_static_target(u64 va);
 extern "C" void rt_dispatch(Ctx* c, u64 va) {
   HostScope host(&self()->park);  // declared before the lock: a suspended thread never waits while holding it
+  g_seen[g_seenPos.fetch_add(1) % 32] = {va, c->gpr[0], c->gpr[14], c->gpr[4], self()->id};
   static int logged = 0;
   if (cfg.trace && logged < 60 && va >= 0x1444e0000ull) { logged++; rlog("dispatch %llx rsp=%llx rbp=%llx rax=%llx lr=%llx", (unsigned long long)va, (unsigned long long)c->gpr[4], (unsigned long long)c->gpr[5], (unsigned long long)c->gpr[0], (unsigned long long)(c->lr)); }
   if (u64 t = rt_static_target(va)) { c->skip = t; return; }  // code that was translated in advance, and the import thunks
