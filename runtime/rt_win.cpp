@@ -165,6 +165,20 @@ static u64 vAlloc(u64 addr, size_t size, u32 type, u32 prot) {
 }
 
 struct ThreadStart { u64 fn, arg; Obj* o; };
+// What ends a thread, whether its function returns or it calls ExitThread: the handle gets signaled
+static void finishThread(Thread* me, u32 code) {
+  Obj* o = (Obj*)me->obj;
+  park_detach(&me->park);
+  { std::lock_guard<std::mutex> l(o->m); o->exitCode = code; o->sig = true; }
+  o->cv.notify_all();
+}
+void rt_exit_thread(u32 code) {
+  Thread* me = self();
+  // not a thread from CreateThread (the main thread): it has no handle and must not take the app with it
+  if (!me->obj) for (;;) sleep(3600);
+  finishThread(me, code);
+  pthread_exit(nullptr);  // the guest frames are simply abandoned
+}
 static void* threadMain(void* p) {
   ThreadStart* t = (ThreadStart*)p;
   { std::unique_lock<std::mutex> l(t->o->m); t->o->cv.wait(l, [&] { return t->o->maxCount == 0; }); }  // maxCount 1: created suspended
@@ -174,11 +188,10 @@ static void* threadMain(void* p) {
     t->o->th = me; me->obj = t->o;
     t->o->cv.wait(l, [&] { return t->o->maxCount == 0; });
   }
-  u32 code = (u32)guest_call(t->fn, {t->arg});
-  park_detach(&me->park);
-  { std::lock_guard<std::mutex> l(t->o->m); t->o->exitCode = code; t->o->sig = true; }
-  t->o->cv.notify_all();
-  delete t;
+  u64 fn = t->fn, arg = t->arg;
+  delete t;  // now, because ExitThread does not come back here
+  u32 code = (u32)guest_call(fn, {arg});
+  finishThread(me, code);
   return nullptr;
 }
 // the thread behind a handle, or nullptr
@@ -397,6 +410,8 @@ void reg_win() {
     if (tid) *tid = 0;
     return newHandle(o);
   });
+  DEF("ExitThread", [](u32 code) { rt_exit_thread(code); });
+  DEF("FreeLibraryAndExitThread", [](u64, u32 code) { rt_exit_thread(code); });
   DEF("GetExitCodeThread", [](u64 h, u32* c) -> int { Obj* o = getObj(h); if (!o) return 0; *c = o->sig ? o->exitCode : 259; return 1; });
   DEF("SetThreadPriority", [](u64, int) -> int { return 1; });
   DEF("SetThreadAffinityMask", [](u64, u64) -> u64 { return 1; });

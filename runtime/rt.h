@@ -47,6 +47,7 @@ u64 guest_call(u64 va, std::initializer_list<u64> args = {});
 u64 rva(u64 va);
 bool rt_start(Recomp& r, std::string& err);  // loads the image and starts the game on this thread
 [[noreturn]] void rt_exit(int code);
+[[noreturn]] void rt_exit_thread(u32 code);  // ends the calling guest thread
 std::string hostPath(const char* win);
 
 typedef std::function<void(Ctx*)> Shim;

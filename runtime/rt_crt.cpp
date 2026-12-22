@@ -193,5 +193,5 @@ void reg_crt() {
     auto it = shims().find("CreateThread"); Ctx tmp = {}; Thread* t = self(); (void)it; (void)tmp; (void)t;
     return 0;
   });
-  DEF("_endthreadex", [](u32) { for (;;) sleep(3600); });
+  DEF("_endthreadex", [](u32 code) { rt_exit_thread(code); });
 }
