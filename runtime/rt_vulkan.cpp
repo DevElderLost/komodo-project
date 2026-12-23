@@ -1,5 +1,9 @@
 // Vulkan for DXVK: "vulkan-1.dll" is the phone's own libvulkan.so. Every vk function that DXVK asks for gets a thunk (names in dynamic_imports.txt);
 // the thunk calls the host function with the first twelve arguments. The Win32 parts become their Android counterparts.
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <sys/resource.h>
 #include "rt.h"
 #include <atomic>
 #include <chrono>
@@ -65,12 +69,39 @@ static void forward(Ctx* c, const char* name) {
 void dbt_stats(u64& blocks, u64& ns, u64& hits);  // rt_dbt.cpp
 static std::atomic<u64> g_shaders{0}, g_pipes{0}, g_pipeNs{0};
 static u64 nowNs() { return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+// What the whole process did since the last frame, to tell apart why a frame was slow: computing (CPU time), waiting for
+// pages that were swapped out or read from a file (major faults), reading files, or plain waiting (none of these).
+struct Usage { u64 cpuMs, faults, readKB, freeMB; };
+static u64 fieldOf(const char* file, const char* name) {
+  u64 v = 0;
+  if (FILE* f = fopen(file, "r")) {
+    char line[128]; size_t n = strlen(name);
+    while (fgets(line, sizeof line, f)) if (!strncmp(line, name, n)) { v = strtoull(line + n, nullptr, 10); break; }
+    fclose(f);
+  }
+  return v;
+}
+static Usage usageNow() {
+  rusage r = {};
+  getrusage(RUSAGE_SELF, &r);
+  return {(u64)(r.ru_utime.tv_sec + r.ru_stime.tv_sec) * 1000 + (u64)(r.ru_utime.tv_usec + r.ru_stime.tv_usec) / 1000, (u64)r.ru_majflt,
+          fieldOf("/proc/self/io", "read_bytes:") >> 10, fieldOf("/proc/meminfo", "MemAvailable:") >> 10};
+}
+
 static void frameDone() {
   static std::mutex m;
   static u64 last, blocks, jitNs, hits, shaders, pipes, pipeNs;
   std::lock_guard<std::mutex> l(m);
   u64 now = nowNs(), b, j, h, s = g_shaders.load(), p = g_pipes.load(), pn = g_pipeNs.load();
   dbt_stats(b, j, h);
+  // /proc is read twice a second and after a slow frame only, not on every frame
+  static Usage used; static u64 usedAt;
+  if (last && now - last > 150000000ull) {
+    Usage u = usageNow();
+    rlog("stall use: in the last %llu ms: cpu %llu ms, major faults %llu, disk read %llu KB, free memory %llu MB", (unsigned long long)((now - usedAt) / 1000000),
+         (unsigned long long)(u.cpuMs - used.cpuMs), (unsigned long long)(u.faults - used.faults), (unsigned long long)(u.readKB - used.readKB), (unsigned long long)u.freeMB);
+    used = u; usedAt = now;
+  } else if (now - usedAt > 500000000ull) { used = usageNow(); usedAt = now; }
   if (g_presents.load() % 1800 == 0) rlog("mono cache: %llu blocks from disk, %llu newly translated (frame %d)", (unsigned long long)h, (unsigned long long)b, g_presents.load());
   if (last && now - last > 150000000ull)
     rlog("stall: frame %d took %llu ms | new code translation: %llu blocks, %llu ms | from mono cache: %llu | shader modules: %llu | pipelines: %llu, %llu ms (all threads)",

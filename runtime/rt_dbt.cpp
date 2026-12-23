@@ -11,6 +11,7 @@
 #include <thread>
 #include <unistd.h>
 #include <unordered_map>
+#include <unordered_set>
 
 struct Block { u8* code; size_t bytes; std::vector<u8> src; u64 va; };
 // A Block is never changed or freed once it is in the table (its code is never reused either), so a thread may keep a
@@ -71,7 +72,7 @@ static std::mutex g_pendingM;
 static std::vector<u8> g_pending;  // new records, written by their own thread so that the game never waits for the disk
 static std::atomic<u64> g_diskHits{0};
 static size_t g_cacheBytes;
-enum : size_t { kCacheMax = 256u << 20 };
+enum : size_t { kCacheMax = 256u << 20, kKeepFree = 28u << 20 };  // kKeepFree: room dbt_prepare leaves for the running game
 void dbt_set_cache(const std::string& path) { g_cachePath = path; }
 
 void dbt_stats(u64& blocks, u64& ns, u64& hits) { blocks = g_jitBlocks.load(); ns = g_jitNs.load(); hits = g_diskHits.load(); }
@@ -187,6 +188,12 @@ static Block place(u64 va, const Rec& r) {
   return b;
 }
 
+// dbt_prepare looks ahead into bytes that may turn out to be data: there a block that cannot be translated is dropped
+// instead of ending the game.
+static bool g_soft;  // guarded by g_dm
+struct Unsupported {};
+#define BAD(...) do { if (g_soft) throw Unsupported(); fatal(__VA_ARGS__); } while (0)
+
 static Rec build(u64 key) {
   const u64 va = key & ~kFpFlags;
   // only called with g_dm held: the buffers are kept, an Insn is large and Mono makes many thousands of blocks
@@ -196,7 +203,7 @@ static Rec build(u64 key) {
   u64 pc = va;
   while (xs.size() < 48) {
     Insn x;
-    if (!decode((const u8*)pc, 15, x)) fatal("run-time translation: cannot decode at %llx (%s)", (unsigned long long)pc, bytesAt(pc).c_str());
+    if (!decode((const u8*)pc, 15, x)) BAD("run-time translation: cannot decode at %llx (%s)", (unsigned long long)pc, bytesAt(pc).c_str());
     xs.push_back(x); pcs.push_back(pc); pc += x.i.length;
     if (endsBlock(x)) break;
   }
@@ -223,9 +230,9 @@ static Rec build(u64 key) {
     }
     auto operandToT1 = [&]() {
       Emit e; e.rva = rva; e.x = &x;
-      if (x.o[0].size != 64) fatal("run-time translation: %s with a %d bit operand at %llx", ZydisMnemonicGetString(M), (int)x.o[0].size, (unsigned long long)p);
+      if (x.o[0].size != 64) BAD("run-time translation: %s with a %d bit operand at %llx", ZydisMnemonicGetString(M), (int)x.o[0].size, (unsigned long long)p);
       int r = e.rv(x.o[0], 64, T1);
-      if (!e.ok) fatal("run-time translation: cannot read the target of %s at %llx (%s)", ZydisMnemonicGetString(M), (unsigned long long)p, bytesAt(p).c_str());
+      if (!e.ok) BAD("run-time translation: cannot read the target of %s at %llx (%s)", ZydisMnemonicGetString(M), (unsigned long long)p, bytesAt(p).c_str());
       if (r != T1) e.a.mov(1, T1, r);
       A.c.insert(A.c.end(), e.a.c.begin(), e.a.c.end());
     };
@@ -245,7 +252,7 @@ static Rec build(u64 key) {
       ended = true;
     } else if (M == ZYDIS_MNEMONIC_RET) {
       u32 k = 8 + (x.i.operand_count_visible ? (u32)x.o[0].imm.value.u : 0);
-      if (k >= 4096) fatal("run-time translation: ret %u", k);
+      if (k >= 4096) BAD("run-time translation: ret %u", k);
       // Every call leaves a host frame {lr, guest return address}. A normal return finds its own address in the top frame and returns with lr.
       // Mono's trampolines and its exception handling (restore_context) leave frames behind: then the frames of the skipped calls are
       // dropped down to the one whose address is being returned to, lr comes from that frame, and the address is dispatched like a jump.
@@ -279,7 +286,7 @@ static Rec build(u64 key) {
         size_t s = A.cbz(M == ZYDIS_MNEMONIC_JRCXZ, 1, 1); branchTo(next); A.here(s); branchTo(target);
       } else {
         int cc = Emit::ccOf(M), c = cc < 0 ? -1 : Emit::map(kind, cc);
-        if (c == -1) fatal("run-time translation: condition of %s at %llx", ZydisMnemonicGetString(M), (unsigned long long)p);
+        if (c == -1) BAD("run-time translation: condition of %s at %llx", ZydisMnemonicGetString(M), (unsigned long long)p);
         if (c >= 0) {
           size_t s = A.bc(c); branchTo(next); A.here(s); branchTo(target);
         } else {
@@ -294,7 +301,7 @@ static Rec build(u64 key) {
       A.w(0xD4200000u | 0xBAD << 5); ended = true;
     } else {
       int ko;
-      if (!emitOne(A, x, rva, live[i], kind, ko)) { rlog("block started at %llx", (unsigned long long)va); dump(va, 96); fatal("run-time translation: no translation for %s at %llx (%s)", ZydisMnemonicGetString(M), (unsigned long long)p, bytesAt(p).c_str()); }
+      if (!emitOne(A, x, rva, live[i], kind, ko)) { if (g_soft) throw Unsupported(); rlog("block started at %llx", (unsigned long long)va); dump(va, 96); BAD("run-time translation: no translation for %s at %llx (%s)", ZydisMnemonicGetString(M), (unsigned long long)p, bytesAt(p).c_str()); }
       kind = ko;
     }
   }
@@ -332,6 +339,55 @@ void dbt_history() {
     for (u8 c : it->second->src) { snprintf(t, sizeof t, "%02x", c); h += t; }
     rlog("x86 %llx: %s", (U)va, h.c_str());
   }
+}
+
+size_t dbt_code_bytes() { std::lock_guard<std::mutex> l(g_dm); return g_dynUsed; }
+
+// Translates ahead of time the code of one JIT-compiled method [lo, hi): every block that can be reached from its start
+// through jumps, branches and the return points of calls. False when the room for translated code is nearly full.
+bool dbt_prepare(u64 lo, u64 hi) {
+  if (hi <= lo || hi - lo > (1u << 20)) return true;
+  std::vector<u64> work{lo};
+  std::unordered_set<u64> seen;
+  while (!work.empty()) {
+    const u64 va = work.back(); work.pop_back();
+    if (va < lo || va >= hi || !seen.insert(va).second) continue;
+    size_t len = 0;
+    {
+      HostScope host(&self()->park);  // as in rt_dispatch
+      std::lock_guard<std::mutex> l(g_dm);
+      if (g_dynUsed + kKeepFree > g_dynCap) return false;
+      auto it = g_blocks.find(va);
+      if (it != g_blocks.end() && unchanged(*it->second)) len = it->second->src.size();
+      else {
+        const Block* b = nullptr;
+        if (const Rec* saved = cacheFind(va)) { b = new Block(place(va, *saved)); g_diskHits.fetch_add(1, std::memory_order_relaxed); }
+        else {
+          g_soft = true;
+          try {
+            Rec r = build(va);
+            b = new Block(place(va, r));
+            cacheAdd(va, r);  // no copy in g_disk: the block is in g_blocks, and memory is short
+            g_jitBlocks.fetch_add(1, std::memory_order_relaxed);
+          } catch (const Unsupported&) {}
+          g_soft = false;
+        }
+        if (!b) continue;
+        g_nBlocks++;
+        g_blocks[va] = b;
+        len = b->src.size();
+      }
+    }
+    // where the block can go on: find its last instruction
+    u64 pc = va, last = va;
+    Insn x;
+    while (pc < va + len && decode((const u8*)pc, 15, x)) { last = pc; pc += x.i.length; }
+    if (pc != va + len || !decode((const u8*)last, 15, x)) continue;
+    const auto M = x.i.mnemonic;
+    if (x.o[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE && x.o[0].imm.is_relative && (isJccX(x) || M == ZYDIS_MNEMONIC_JMP)) work.push_back(pc + x.o[0].imm.value.s);
+    if (M != ZYDIS_MNEMONIC_JMP && M != ZYDIS_MNEMONIC_RET && M != ZYDIS_MNEMONIC_INT3 && M != ZYDIS_MNEMONIC_INT && M != ZYDIS_MNEMONIC_UD2 && M != ZYDIS_MNEMONIC_HLT) work.push_back(pc);
+  }
+  return true;
 }
 
 u64 rt_static_target(u64 va);

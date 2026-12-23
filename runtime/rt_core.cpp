@@ -327,6 +327,7 @@ bool rt_start(Recomp& r, std::string& err) {
     if (!(u32)ok) { err = "library start failed: " + r.mods[k].path; return false; }
     rlog("started %s", r.mods[k].path.c_str());
   }
+  rt_prejit_start(cfg.gameDir);  // does nothing without prejit.txt
   u64 code0 = guest_call(Recomp::BASE + r.mods[0].entry);
   rlog("game returned %llu", (unsigned long long)code0);
   return true;

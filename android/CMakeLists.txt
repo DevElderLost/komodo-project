@@ -9,8 +9,19 @@ add_subdirectory(${P}/third_party/zydis zydis)
 add_subdirectory(${P}/third_party/adrenotools adrenotools)  # loads a custom Vulkan driver (BSD-2, see NOTICE.md)
 set(RT ${P}/runtime)
 add_library(durango_native SHARED ${P}/recomp/recomp.cpp ${P}/recomp/emit_int.cpp ${P}/recomp/emit_vec.cpp ${P}/native/analyze_jni.cpp
-  ${RT}/host_android.cpp ${RT}/rt_core.cpp ${RT}/rt_win.cpp ${RT}/rt_crt.cpp ${RT}/rt_emu.cpp ${RT}/rt_shell.cpp ${RT}/rt_user.cpp ${RT}/rt_dbt.cpp ${RT}/rt_suspend.cpp ${RT}/rt_vulkan.cpp ${RT}/rt_net.cpp ${RT}/vulkan_names.cpp ${RT}/dynamic_names.cpp
+  ${RT}/host_android.cpp ${RT}/rt_core.cpp ${RT}/rt_win.cpp ${RT}/rt_crt.cpp ${RT}/rt_emu.cpp ${RT}/rt_shell.cpp ${RT}/rt_user.cpp ${RT}/rt_dbt.cpp ${RT}/rt_prejit.cpp ${RT}/rt_suspend.cpp ${RT}/rt_vulkan.cpp ${RT}/rt_net.cpp ${RT}/vulkan_names.cpp ${RT}/dynamic_names.cpp
   ${RT}/d3d.cpp ${RT}/d3d_draw.cpp ${RT}/dxbc.cpp ${RT}/gles_host.cpp ${RT}/xaudio2.cpp)
+# The id of the translation caches: a hash of the sources that decide what the translated code looks like. A new APK keeps the
+# caches (also the Mono one, which grows while playing) unless one of these files changed.
+set(ID_SOURCES "")
+foreach(f recomp/recomp.cpp recomp/recomp.h recomp/emit_int.cpp recomp/emit_vec.cpp recomp/emit.h recomp/a64.h runtime/rt_dbt.cpp runtime/rt_prejit.cpp runtime/host_android.cpp)
+  file(SHA256 ${P}/${f} h)
+  string(APPEND ID_SOURCES ${h})
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${P}/${f})
+endforeach()
+string(SHA256 RC_ID "${ID_SOURCES}")
+string(SUBSTRING ${RC_ID} 0 16 RC_ID)
+target_compile_definitions(durango_native PRIVATE RC_BUILD_ID="${RC_ID}")
 target_include_directories(durango_native PRIVATE ${P}/recomp ${P}/runtime)
 target_compile_options(durango_native PRIVATE -O2 -g -fno-strict-aliasing)
 target_link_libraries(durango_native PRIVATE Zydis adrenotools aaudio log android dl EGL GLESv3)
