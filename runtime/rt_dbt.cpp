@@ -16,7 +16,7 @@ static std::unordered_map<u64, const Block*> g_blocks;
 // The blocks this thread used last. Mono's code leaves a block at every branch and call, millions of times a second,
 // and the lock and the table lookup are too slow for that.
 struct Cached { u64 va; const Block* b; };
-enum { kCacheBits = 12 };
+enum { kCacheBits = 14 };  // 4096 entries were too few for Mono's code: every miss takes the lock
 static thread_local Cached t_cache[1 << kCacheBits];
 static Cached& cacheSlot(u64 va) { return t_cache[(va ^ (va >> kCacheBits)) & ((1 << kCacheBits) - 1)]; }
 static bool unchanged(const Block& b) { return !memcmp(b.src.data(), (const void*)b.va, b.src.size()); }
@@ -181,6 +181,9 @@ struct Seen { u64 va, rax, rcx, rdx, rbx, rsp, rsi, rdi, r8, r9, r13, r14, r15; 
 enum { kSeen = 96 };
 static Seen g_seen[kSeen];
 static std::atomic<u32> g_seenPos{0};
+// Progress for the watchdog, added up in steps: one shared counter written on every dispatch makes the cores fight over it.
+static std::atomic<u32> g_dispatches{0};
+static thread_local u32 t_dispatches;
 void dbt_history() {
   typedef unsigned long long U;
   u32 end = g_seenPos.load(), begin = end > kSeen ? end - kSeen : 0;
@@ -208,10 +211,10 @@ u64 rt_static_target(u64 va);
 u32 dbt_report() {
   std::lock_guard<std::mutex> l(g_dm);
   dbt_history();
-  return g_seenPos.load();
+  return g_dispatches.load();
 }
 // the same count without the dump, for the later reports of the watchdog
-u32 dbt_count() { return g_seenPos.load(); }
+u32 dbt_count() { return g_dispatches.load(); }
 
 // Asks Mono itself which C# method an address of JIT code belongs to. Runs guest code from the crash handler,
 // so it comes last: everything else is already in the log if this fails.
@@ -296,7 +299,9 @@ extern "C" void rt_dispatch(Ctx* c, u64 key) {
   const u64 va = key & ~kFpFlags;
   HostScope host(&self()->park);  // declared before the lock: a suspended thread never waits while holding it
   const auto* r = c->gpr;
-  g_seen[g_seenPos.fetch_add(1) % kSeen] = {va, r[0], r[1], r[2], r[3], r[4], r[6], r[7], r[8], r[9], r[13], r[14], r[15], self()->id};
+  if (!(++t_dispatches & 0xFFF)) g_dispatches.fetch_add(0x1000, std::memory_order_relaxed);
+  if (cfg.verbose || cfg.trace)  // the history for crash reports costs time on every dispatch: debug.txt switches it on
+    g_seen[g_seenPos.fetch_add(1) % kSeen] = {va, r[0], r[1], r[2], r[3], r[4], r[6], r[7], r[8], r[9], r[13], r[14], r[15], self()->id};
   static int logged = 0;
   if (cfg.trace && logged < 60 && va >= 0x1444e0000ull) { logged++; rlog("dispatch %llx rsp=%llx rbp=%llx rax=%llx lr=%llx", (unsigned long long)va, (unsigned long long)c->gpr[4], (unsigned long long)c->gpr[5], (unsigned long long)c->gpr[0], (unsigned long long)(c->lr)); }
   if (u64 t = rt_static_target(va)) { c->skip = t; return; }  // code that was translated in advance, and the import thunks

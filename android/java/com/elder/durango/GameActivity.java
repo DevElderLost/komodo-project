@@ -103,11 +103,26 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     File files = getExternalFilesDir(null) != null ? getExternalFilesDir(null) : getFilesDir();
     File save = new File(files, "save");
     save.mkdirs();
-    // Unity's asset cache: rebuilt from the game's own files. A half-written entry from an earlier crash would be read back.
-    deleteTree(new File(save, "Users/player/AppData/Roaming/Unity"));
+    // Unity's asset cache is kept between runs (building it again takes minutes). Only what an earlier crash left half done
+    // is removed. A file clearcache.txt in the game folder empties the whole cache.
+    File cache = new File(save, "Users/player/AppData/Roaming/Unity");
+    if (new File(dir, "clearcache.txt").exists()) deleteTree(cache);
+    else cleanCache(cache);
     String driverName = installDriver(dir);
     String driverDir = new File(getFilesDir(), "driver").getAbsolutePath() + "/";
     Runner.start(dir, save.getAbsolutePath(), files.getAbsolutePath(), h.getSurface(), trace, getApplicationInfo().nativeLibraryDir, driverDir, driverName, mode);
+  }
+  /** Unity/<product>/<bundle>/<version>/{__data, __info}; new entries are built in Temp and renamed when complete. */
+  private static void cleanCache(File cache) {
+    deleteTree(new File(cache, "Temp"));
+    for (File product : dirs(cache))
+      for (File bundle : dirs(product))
+        for (File version : dirs(bundle))
+          if (new File(version, "__data").length() == 0 || new File(version, "__info").length() == 0) deleteTree(version);
+  }
+  private static File[] dirs(File f) {
+    File[] d = f.listFiles(File::isDirectory);
+    return d != null ? d : new File[0];
   }
   private static void deleteTree(File f) {
     File[] inside = f.listFiles();

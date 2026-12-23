@@ -145,6 +145,7 @@ static void logCommand(const char* what, u64 cmd, long long got) {
 static thread_local u64 g_lastRead[6];  // handler, class, function, rdx, r8, r9
 static void logHandler() {
   const u64 base = Recomp::BASE + 0xb0000;
+  if (!g_lastRead[0]) return;  // probe 6 is off (no debug.txt)
   rlog("read handler %llx class UnityPlayer+%llx function UnityPlayer+%llx args %llx %llx %llx", (unsigned long long)g_lastRead[0],
        (unsigned long long)(g_lastRead[1] - base), (unsigned long long)(g_lastRead[2] - base), (unsigned long long)g_lastRead[3],
        (unsigned long long)g_lastRead[4], (unsigned long long)g_lastRead[5]);

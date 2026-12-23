@@ -156,6 +156,7 @@ static void* gameMain(void* p) {
   sa.sa_sigaction = onSignal; sa.sa_flags = SA_SIGINFO | SA_NODEFER;
   for (int s : {SIGSEGV, SIGBUS, SIGILL, SIGFPE}) sigaction(s, &sa, nullptr);
   cfg.gameDir = st->game; cfg.saveDir = st->save; cfg.trace = st->trace;
+  cfg.verbose = access((st->game + "/debug.txt").c_str(), F_OK) == 0;  // diagnostics, slower
   rlog("Durango port (komodo), game folder %s, screen %dx%d, log file %s", st->game.c_str(), g_screenW, g_screenH, logPath.c_str());
   cfg.gles = st->mode == "opengles";
   rlog("mode: %s", st->mode.c_str());
@@ -176,12 +177,14 @@ static void* gameMain(void* p) {
       {0x397217, "\xc7\x47\x40\x02", 4, 0}, {0x3972ca, "\x48\x3b\x47\x30", 5, 0x3971e6},
       {0x55d562, "\x41\xff\x52\x18", 6, 0}};
     for (auto& p : probes) {
+      // only 3 and 5 (the retry of short reads) are needed to play; the others run on hot paths and only write diagnostics
+      if (!cfg.verbose && p.id != 3 && p.id != 5) continue;
       u32 at = g_rec.mods[1].rva + p.rva;
       if (!memcmp(&g_rec.image[at], p.code, 4)) { g_rec.hooks.push_back({at, p.retry ? g_rec.mods[1].rva + p.retry : 0, p.id}); rlog("probe %u: on", p.id); }
       else rlog("probe %u: off, other UnityPlayer.dll", p.id);
     }
   }
-  std::string cache = st->files + "/game_probe4_" + st->mode + ".cache";  // one per mode, so switching does not translate again every time
+  std::string cache = st->files + (cfg.verbose ? "/game_probe5d_" : "/game_probe5_") + st->mode + ".cache";  // one per mode, so switching does not translate again every time
   if (g_rec.loadCache(cache)) rlog("translation: read from the cache");
   else {
     rlog("translation: no cache (%s), translating now (about 15 seconds)", g_rec.cacheWhy.c_str());
