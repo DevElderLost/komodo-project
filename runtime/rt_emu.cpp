@@ -148,6 +148,10 @@ static void logHandler() {
   rlog("read handler %llx class UnityPlayer+%llx function UnityPlayer+%llx args %llx %llx %llx", (unsigned long long)g_lastRead[0],
        (unsigned long long)(g_lastRead[1] - base), (unsigned long long)(g_lastRead[2] - base), (unsigned long long)g_lastRead[3],
        (unsigned long long)g_lastRead[4], (unsigned long long)g_lastRead[5]);
+  // LocalFileSystem::Read (UnityPlayer+a610a0): rdx is the file {path at 0, HANDLE at +0x428}
+  const u64 file = g_lastRead[3];
+  if (g_lastRead[2] - base == 0xa610a0 && greadable(file) && greadable(file + 0x42f))
+    rlog("read handler file: %.400s handle %llx", (const char*)file, (unsigned long long)*(const u64*)(file + 0x428));
   dumpObject("h", g_lastRead[0], 1);
 }
 

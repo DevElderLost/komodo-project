@@ -553,6 +553,8 @@ static u64 openFile(const std::string& p, u32 access, u32 sharing, u32 disp) {
   if (fd < 0 && errno == EISDIR && disp == 3) fd = open(hp.c_str(), O_RDONLY);  // a handle to a directory
   if (wr || disp != 3) cacheTrace("open for write", hp, fd >= 0);
   if (fd < 0 && (errno != ENOENT || wr) && !(stat(hp.c_str(), &st) == 0 && disp == 1)) fileFail("open", hp);
+  // a bundle that is gone from the cache: Unity only says "Unable to open archive file"
+  else if (fd < 0 && cache && hp.size() > 7 && !hp.compare(hp.size() - 7, 7, "/__data")) fileFail("open", hp);
   if (fd < 0) { self()->err = errno == ENOENT ? 2 : errno == EEXIST ? 80 : errno == EACCES ? 5 : 3; if (cfg.trace) rlog("open failed: %s", hp.c_str()); return ~0ull; }
   Obj* o = new Obj; o->kind = 4; o->fd = fd;
   static std::set<std::string> names;  // guarded by sl
@@ -914,6 +916,13 @@ static void reg_win2() {
   DEF("RemoveDirectoryW", [](const u16* p) -> int { return removeDir(narrow(p)); });
   static auto removeFile = [](const std::string& h) -> int {
     if (share::busy(h.c_str())) { cacheTrace("delete refused, in use", h, 0); self()->err = 32; return 0; }
+    // An entry of Unity's asset cache is in use while its __lock is held. Unity closes __data between reads, and its cache
+    // cleaner then removed it from under a mounted bundle: every later read gave 0 bytes (pink shaders).
+    size_t slash = h.find_last_of('/');
+    if (h.find("/Roaming/Unity/") != std::string::npos && h.find("/Roaming/Unity/Temp/") == std::string::npos &&
+        slash != std::string::npos && h.compare(slash + 1, std::string::npos, "__lock") && share::busy((h.substr(0, slash) + "/__lock").c_str())) {
+      cacheTrace("delete refused, entry locked", h, 0); self()->err = 32; return 0;
+    }
     if (unlink(h.c_str()) == 0) { cacheTrace("delete", h, 1); return 1; }
     if (errno != ENOENT) fileFail("delete", h);
     self()->err = winError(errno);
