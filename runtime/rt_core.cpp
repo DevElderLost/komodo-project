@@ -45,7 +45,7 @@ void rlog(const char* f, ...) {
   if (rt_log_sink) rt_log_sink(b);
 }
 static Recomp* R;
-static u32 g_noHooks[64];
+static u32 g_noHooks[64] = {0, 1};  // hook 1 is the reader probe (only translated in if host_android adds it)
 const Recomp& rt_recomp() { return *R; }
 static const u8* g_code;
 static u32* g_table;

@@ -2,6 +2,7 @@
 #include "rt.h"
 #include <cmath>
 #include <cstring>
+#include <cstdio>
 
 static thread_local u64 t_idBit;  // the ID flag of EFLAGS: a program toggles it to find out whether cpuid exists
 
@@ -102,8 +103,36 @@ extern "C" void rt_x87(Ctx* c, u32 op, u64 addr) {
     default: fatal("x87 instruction %x", op);
   }
 }
+// Hook 1, on UnityPlayer's string reader right after it read the 4-byte length (eax): rsi+0x18 is the file reader
+// {cursor, block start, block end, cacher, int block number, block size}. The last reads of every thread are kept; a length
+// that cannot be true prints them, so the log shows where the reading position went wrong.
+static void readerProbe(Ctx* c) {
+  struct Read { u64 pos, cacher; u32 len; };
+  static thread_local Read ring[64];
+  static thread_local u32 n;
+  const u64* r = (const u64*)(c->gpr[6] + 0x18);
+  u64 cursor = r[0], start = r[1], cacher = r[3], size = r[5];
+  u32 block = (u32)r[4], len = (u32)c->gpr[0];
+  u64 pos = block * size + (cursor - start) - 4;  // where the length stands in the file
+  ring[n++ % 64] = {pos, cacher, len};
+  if (len < 0x1000000) return;
+  rlog("reader: bad string length %x at file position %llu (block %u of %llu bytes, cacher %llx)", len, (unsigned long long)pos, block, (unsigned long long)size, (unsigned long long)cacher);
+  for (u32 i = n > 64 ? n - 64 : 0; i < n; i++) {
+    const Read& e = ring[i % 64];
+    rlog("reader: pos %llu len %u cacher %llx", (unsigned long long)e.pos, e.len, (unsigned long long)e.cacher);
+  }
+  u64 bytes = cursor - start;
+  if (bytes > 65536 || !greadable(start) || !greadable(cursor)) return;
+  std::string out = cfg.gameDir + "/crash_reader.bin";
+  if (FILE* f = fopen(out.c_str(), "wb")) {
+    fwrite((const void*)start, 1, bytes, f); fclose(f);
+    rlog("reader: block written to %s", out.c_str());
+  } else rlog("reader: cannot write %s", out.c_str());
+}
+
 void rt_emulate(Ctx* c, u32 id) {
   switch (id) {
+    case 1: readerProbe(c); break;
     case 0xF001: cpuid(c); break;
     case 0xF002: c->gpr[4] -= 8; *(u64*)c->gpr[4] = 0x202 | t_idBit; break;                       // pushfq: IF and bit 1, no arithmetic flags
     case 0xF003: t_idBit = *(u64*)c->gpr[4] & 0x200000; c->gpr[4] += 8; break;                    // popfq

@@ -169,7 +169,12 @@ static void* gameMain(void* p) {
   rt_extra_reg = [] { if (cfg.gles) reg_gles(); reg_audio(); };
   std::string err;
   if (!g_rec.load(mods, err)) { rlog("load failed: %s", err.c_str()); return nullptr; }
-  std::string cache = st->files + "/game_" + st->mode + ".cache";  // one per mode, so switching does not translate again every time
+  {  // reader probe (rt_emu.cpp), only if the code at this place is the expected "cmp qword ptr [rbx], 0"
+    u32 at = g_rec.mods[1].rva + 0x148706;
+    if (!memcmp(&g_rec.image[at], "\x48\x83\x3b\x00", 4)) { g_rec.hooks.push_back({at, 0, 1}); rlog("reader probe: on"); }
+    else rlog("reader probe: off, other UnityPlayer.dll");
+  }
+  std::string cache = st->files + "/game_probe_" + st->mode + ".cache";  // one per mode, so switching does not translate again every time
   if (g_rec.loadCache(cache)) rlog("translation: read from the cache");
   else {
     rlog("translation: no cache (%s), translating now (about 15 seconds)", g_rec.cacheWhy.c_str());
