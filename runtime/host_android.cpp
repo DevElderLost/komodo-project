@@ -15,6 +15,7 @@
 #include <signal.h>
 #include <stdlib.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <ucontext.h>
 #include <unistd.h>
@@ -26,6 +27,7 @@ extern ptrdiff_t g_dynDelta;
 extern const char* const kDynamicNames[];
 u64 dbt_guest_of(u64 hostPc, u64* blockVa);
 void dbt_history();
+void dbt_set_cache(const std::string& path);
 u32 dbt_report();
 u32 dbt_count();
 void rt_where();
@@ -181,6 +183,41 @@ static void loadEnvFile(const std::string& path) {
 }
 
 struct Start { std::string game, save, files; bool trace; std::string mode; };  // mode: "opengles" or "dxvk_<version>", see Mode.java
+// Loads the game's modules and gets their translation from the cache, or translates and saves it.
+static bool prepare(const std::string& game, const std::string& files, const std::string& mode, bool force, std::string* out) {
+  auto say = [&](const std::string& m, bool ok) { if (out) *out = m; return ok; };
+  std::string report;
+  auto mods = findGameModules(game, report, cfg.gles);
+  rlog("%s", report.c_str());
+  if (mods.size() < 3) { rlog("modules are missing: DurangoV2.exe, UnityPlayer.dll and mono.dll are needed"); return say("Modul tidak lengkap: perlu DurangoV2.exe, UnityPlayer.dll, mono.dll", false); }
+  for (const char* const* n = kDynamicNames; *n; n++) g_rec.dyn.push_back(*n);
+  if (cfg.gles) gles_names(g_rec.dyn);
+  audio_names(g_rec.dyn);
+  rt_extra_reg = [] { if (cfg.gles) reg_gles(); reg_audio(); };
+  std::string err;
+  if (!g_rec.load(mods, err)) { rlog("load failed: %s", err.c_str()); return say("Gagal memuat: " + err, false); }
+  {  // probes (rt_emu.cpp), each only if the code at its place is the expected one
+    // retry: where the guest goes on when the hook asks to read again (the lookup of the file handler), 0 = none
+    static const struct { u32 rva; const char* code; u32 id, retry; } probes[] = {
+      {0x148706, "\x48\x83\x3b\x00", 1, 0}, {0x397055, "\x8d\x48\x02\xeb", 2, 0}, {0x39706e, "\x33\xd2\xb9\x02", 3, 0x397041},
+      {0x397217, "\xc7\x47\x40\x02", 4, 0}, {0x3972ca, "\x48\x3b\x47\x30", 5, 0x3971e6},
+      {0x55d562, "\x41\xff\x52\x18", 6, 0}};
+    for (auto& p : probes) {
+      // only 3 and 5 (the retry of short reads) are needed to play; the others run on hot paths and only write diagnostics
+      if (!cfg.verbose && p.id != 3 && p.id != 5) continue;
+      u32 at = g_rec.mods[1].rva + p.rva;
+      if (!memcmp(&g_rec.image[at], p.code, 4)) { g_rec.hooks.push_back({at, p.retry ? g_rec.mods[1].rva + p.retry : 0, p.id}); rlog("probe %u: on", p.id); }
+      else rlog("probe %u: off, other UnityPlayer.dll", p.id);
+    }
+  }
+  std::string cache = files + (cfg.verbose ? "/game_probe5d_" : "/game_probe5_") + mode + ".cache";  // one per mode, so switching does not translate again every time
+  if (!force && g_rec.loadCache(cache)) { rlog("translation: read from the cache"); return say("Kode EXE/DLL sudah tersimpan dan masih cocok.", true); }
+  rlog("translation: no cache (%s), translating now (about 15 seconds)", g_rec.cacheWhy.c_str());
+  g_rec.translate();
+  bool saved = g_rec.saveCache(cache);
+  rlog("translation: %s", saved ? "cache saved" : "cache NOT saved");
+  return say(saved ? "Kode EXE/DLL sudah di-recompile dan disimpan." : "Recompile selesai tetapi GAGAL disimpan (penyimpanan penuh?).", saved || !out);
+}
 static void* gameMain(void* p) {
   Start* st = (Start*)p;
   // The log lives in the game folder: on Android 11 and later Android/data cannot be opened by file managers, the game folder can.
@@ -198,44 +235,42 @@ static void* gameMain(void* p) {
   rlog("Durango port (komodo), game folder %s, screen %dx%d, log file %s", st->game.c_str(), g_screenW, g_screenH, logPath.c_str());
   cfg.gles = st->mode == "opengles";
   rlog("mode: %s", st->mode.c_str());
+  {  // Mesa (Turnip) keeps compiled shaders on disk, so that they are not compiled again at every start. An app has no HOME, so name the folder.
+    const std::string dir = st->files + "/shader_cache";
+    if (mkdir(dir.c_str(), 0700) && errno != EEXIST) rlog("shader cache: cannot create %s: %s", dir.c_str(), strerror(errno));
+    setenv("MESA_SHADER_CACHE_DIR", dir.c_str(), 0);
+    setenv("MESA_SHADER_CACHE_DISABLE", "false", 0);
+    setenv("MESA_SHADER_CACHE_MAX_SIZE", "512M", 0);
+    rlog("shader cache: %s", getenv("MESA_SHADER_CACHE_DIR"));
+  }
   loadEnvFile(st->game + "/env.txt");  // before DXVK and the Vulkan driver are loaded; wins over the "full log" defaults
-  std::string report;
-  auto mods = findGameModules(st->game, report, cfg.gles);
-  rlog("%s", report.c_str());
-  if (mods.size() < 3) { rlog("modules are missing: DurangoV2.exe, UnityPlayer.dll and mono.dll are needed"); return nullptr; }
-  for (const char* const* n = kDynamicNames; *n; n++) g_rec.dyn.push_back(*n);
-  if (cfg.gles) gles_names(g_rec.dyn);
-  audio_names(g_rec.dyn);
-  rt_extra_reg = [] { if (cfg.gles) reg_gles(); reg_audio(); };
-  std::string err;
-  if (!g_rec.load(mods, err)) { rlog("load failed: %s", err.c_str()); return nullptr; }
-  {  // probes (rt_emu.cpp), each only if the code at its place is the expected one
-    // retry: where the guest goes on when the hook asks to read again (the lookup of the file handler), 0 = none
-    static const struct { u32 rva; const char* code; u32 id, retry; } probes[] = {
-      {0x148706, "\x48\x83\x3b\x00", 1, 0}, {0x397055, "\x8d\x48\x02\xeb", 2, 0}, {0x39706e, "\x33\xd2\xb9\x02", 3, 0x397041},
-      {0x397217, "\xc7\x47\x40\x02", 4, 0}, {0x3972ca, "\x48\x3b\x47\x30", 5, 0x3971e6},
-      {0x55d562, "\x41\xff\x52\x18", 6, 0}};
-    for (auto& p : probes) {
-      // only 3 and 5 (the retry of short reads) are needed to play; the others run on hot paths and only write diagnostics
-      if (!cfg.verbose && p.id != 3 && p.id != 5) continue;
-      u32 at = g_rec.mods[1].rva + p.rva;
-      if (!memcmp(&g_rec.image[at], p.code, 4)) { g_rec.hooks.push_back({at, p.retry ? g_rec.mods[1].rva + p.retry : 0, p.id}); rlog("probe %u: on", p.id); }
-      else rlog("probe %u: off, other UnityPlayer.dll", p.id);
-    }
-  }
-  std::string cache = st->files + (cfg.verbose ? "/game_probe5d_" : "/game_probe5_") + st->mode + ".cache";  // one per mode, so switching does not translate again every time
-  if (g_rec.loadCache(cache)) rlog("translation: read from the cache");
-  else {
-    rlog("translation: no cache (%s), translating now (about 15 seconds)", g_rec.cacheWhy.c_str());
-    g_rec.translate();
-    rlog("translation: %s", g_rec.saveCache(cache) ? "cache saved" : "cache NOT saved");
-  }
+  if (!prepare(st->game, st->files, st->mode, false, nullptr)) return nullptr;
+  dbt_set_cache(st->files + "/mono_" + st->mode + ".jit");
   // x86 instructions without a translation; the game stops when it reaches one of them
   for (auto& m : g_rec.st.missing) rlog("translation: not supported: %s (%d)", m.first.c_str(), (int)m.second);
   pthread_t dog;
   if (!pthread_create(&dog, nullptr, watchdog, nullptr)) pthread_detach(dog);
+  std::string err;
   if (!rt_start(g_rec, err)) rlog("start failed: %s", err.c_str());
   return nullptr;
+}
+
+// The button "Recompile & simpan": the same translation as at the start of the game, without starting it.
+extern "C" JNIEXPORT jstring JNICALL Java_com_elder_durango_Runner_precompile(JNIEnv* e, jclass, jstring game, jstring files, jstring mode, jboolean trace) {
+  auto s = [&](jstring j) { const char* c = e->GetStringUTFChars(j, nullptr); std::string r = c; e->ReleaseStringUTFChars(j, c); return r; };
+  static std::mutex m;
+  std::lock_guard<std::mutex> l(m);
+  std::string dir = s(game), priv = s(files), md = s(mode), msg;
+  g_rec = Recomp();
+  cfg.gles = md == "opengles";
+  cfg.gameDir = dir;
+  cfg.verbose = trace || access((dir + "/debug.txt").c_str(), F_OK) == 0;  // as in gameMain: it decides which cache is used
+  prepare(dir, priv, md, true, &msg);
+  struct stat st {};
+  if (stat((priv + "/mono_" + md + ".jit").c_str(), &st) == 0) msg += "\nCache Mono: " + std::to_string(st.st_size >> 10) + " KB (bertambah sambil bermain).";
+  else msg += "\nCache Mono: belum ada, direkam saat game dimainkan.";
+  g_rec = Recomp();  // give the memory back
+  return e->NewStringUTF(msg.c_str());
 }
 
 void rt_touch(int phase, int id, float x, float y);  // rt_user.cpp

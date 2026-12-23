@@ -100,6 +100,10 @@ public class MainActivity extends Activity {
       @Override public void afterTextChanged(Editable s) { showMode(); }
     });
 
+    Button pre = new Button(this);
+    pre.setText("Recompile & simpan");
+    root.addView(pre);
+
     Button play = new Button(this);
     play.setText("Jalankan game (uji)");
     play.setOnClickListener(v -> {
@@ -113,6 +117,24 @@ public class MainActivity extends Activity {
       startActivity(i);
     });
     root.addView(play);
+
+    pre.setOnClickListener(v -> {
+      if (!hasAccess()) { out.setText("Akses file belum diberikan. Tekan \"Beri akses semua file\" dulu."); return; }
+      final String dir = path.getText().toString().trim();
+      final String mode = Mode.of(dir);
+      final boolean trace = full.isChecked();
+      final String files = getExternalFilesDir(null) != null ? getExternalFilesDir(null).getAbsolutePath() : getFilesDir().getAbsolutePath();
+      sp.edit().putString("dir", dir).apply();
+      pre.setEnabled(false);
+      play.setEnabled(false);
+      out.setText("Recompile " + dir + " ...\nJangan tutup aplikasi.");
+      new Thread(() -> {
+        String r;
+        try { r = Runner.precompile(dir, files, mode, trace); } catch (Throwable t) { r = "error: " + t; }
+        final String text = r;
+        runOnUiThread(() -> { out.setText(text); pre.setEnabled(true); play.setEnabled(true); });
+      }).start();
+    });
 
     out = new TextView(this);
     out.setTypeface(Typeface.MONOSPACE);

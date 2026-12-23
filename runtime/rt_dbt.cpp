@@ -4,9 +4,12 @@
 #include "rt.h"
 #include "../recomp/emit.h"
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <thread>
+#include <unistd.h>
 #include <unordered_map>
 
 struct Block { u8* code; size_t bytes; std::vector<u8> src; u64 va; };
@@ -25,11 +28,15 @@ static u8 *g_stubs, *g_dyn;
 static size_t g_dynUsed, g_dynCap;
 static u32 g_dispatchOff, g_hookOff;
 static u64 g_nBlocks, g_nRetranslated;
+static std::atomic<u64> g_jitBlocks{0}, g_jitNs{0};  // for the stall report (rt_vulkan.cpp)
 ptrdiff_t g_dynDelta = 0;  // where the code is written, relative to where it runs (non zero when the phone refuses memory that is writable and executable)
+
+static void cacheOpen(u64 fp);  // the disk cache, below
 
 void dbt_init(u8* code, u8* dyn, size_t cap, const Recomp& r) {
   g_stubs = code; g_dyn = dyn; g_dynCap = cap; g_dynUsed = 0; g_dispatchOff = r.dispatchOff; g_hookOff = r.hookOff;
-  g_blocks.reserve(1 << 16);  // no rehash while every thread waits for the lock
+  g_blocks.reserve(1 << 19);  // no rehash while every thread waits for the lock
+  cacheOpen(r.fp);
 }
 
 static bool isJccX(const Insn& x) { return x.i.meta.category == ZYDIS_CATEGORY_COND_BR; }
@@ -49,7 +56,138 @@ static void dump(u64 from, int n) {
 // for, and the block found under the marked address is translated for those flags.
 static constexpr u64 kFpFlags = 1ull << 63;
 
-static Block build(u64 key) {
+// A translated block before it is placed in memory. It does not depend on where it will run (the branches into the stubs
+// are filled in by place()), so it can be kept on disk and used again in a later run.
+struct Fixup { u32 at; u8 stub; };  // stub: 0 = dispatch, 1 = hook
+struct Rec { std::vector<u8> src; std::vector<u32> words; std::vector<Fixup> fixes; };
+
+// ---- the disk cache (files/mono_<mode>.jit)
+// Header: "KJT1", translator build, fingerprint of the game modules. Then one record per block:
+// u32 size, u32 checksum, {u64 key, u32 source bytes, u32 words, u32 fixups, source, words, fixups}. Only ever appended to.
+const char* rc_build();  // recomp.cpp
+static std::string g_cachePath;
+static std::unordered_multimap<u64, Rec> g_disk;  // guarded by g_dm
+static std::mutex g_pendingM;
+static std::vector<u8> g_pending;  // new records, written by their own thread so that the game never waits for the disk
+static std::atomic<u64> g_diskHits{0};
+static size_t g_cacheBytes;
+enum : size_t { kCacheMax = 256u << 20 };
+void dbt_set_cache(const std::string& path) { g_cachePath = path; }
+
+void dbt_stats(u64& blocks, u64& ns, u64& hits) { blocks = g_jitBlocks.load(); ns = g_jitNs.load(); hits = g_diskHits.load(); }
+static u32 checksum(const u8* p, size_t n) { u32 h = 2166136261u; while (n--) h = (h ^ *p++) * 16777619u; return h; }
+static void put(std::vector<u8>& o, const void* p, size_t n) { o.insert(o.end(), (const u8*)p, (const u8*)p + n); }
+
+static std::vector<u8> cacheHeader(u64 fp) {
+  std::vector<u8> h;
+  const char* b = rc_build();
+  u32 n = (u32)strlen(b);
+  put(h, "KJT1", 4); put(h, &n, 4); put(h, b, n); put(h, &fp, 8);
+  return h;
+}
+
+static bool parseRec(const u8* p, size_t n, u64& key, Rec& r) {
+  u32 ns, nw, nf;
+  if (n < 20) return false;
+  memcpy(&key, p, 8); memcpy(&ns, p + 8, 4); memcpy(&nw, p + 12, 4); memcpy(&nf, p + 16, 4);
+  if (!ns || ns > 48 * 15 || !nw || nw > 65536 || nf > nw || n != 20 + ns + 4ull * nw + 5ull * nf) return false;
+  p += 20;
+  r.src.assign(p, p + ns); p += ns;
+  r.words.resize(nw); memcpy(r.words.data(), p, 4ull * nw); p += 4ull * nw;
+  r.fixes.resize(nf);
+  for (auto& f : r.fixes) { memcpy(&f.at, p, 4); f.stub = p[4]; p += 5; if (f.at >= nw || f.stub > 1) return false; }
+  return true;
+}
+
+static void cacheOpen(u64 fp) {
+  if (g_cachePath.empty()) return;
+  std::vector<u8> head = cacheHeader(fp), d;
+  if (FILE* f = fopen(g_cachePath.c_str(), "rb")) {
+    u8 buf[65536]; size_t n;
+    while ((n = fread(buf, 1, sizeof buf, f)) > 0) put(d, buf, n);
+    fclose(f);
+  }
+  size_t good = 0;
+  if (d.size() >= head.size() && !memcmp(d.data(), head.data(), head.size())) {
+    good = head.size();
+    while (good + 8 <= d.size()) {
+      u32 n, sum; u64 key; Rec r;
+      memcpy(&n, &d[good], 4); memcpy(&sum, &d[good + 4], 4);
+      if (n > d.size() - good - 8 || checksum(&d[good + 8], n) != sum || !parseRec(&d[good + 8], n, key, r)) break;
+      g_disk.emplace(key, std::move(r));
+      good += 8 + n;
+    }
+  } else if (!d.empty()) rlog("mono cache: made by another build or for other game files, starting a new one");
+  if (good) {  // cut off a record that was only half written when the game was closed
+    if (good < d.size() && truncate(g_cachePath.c_str(), (off_t)good)) { rlog("mono cache: cannot repair, not saving"); return; }
+  } else {
+    FILE* f = fopen(g_cachePath.c_str(), "wb");
+    if (!f || fwrite(head.data(), 1, head.size(), f) != head.size()) { rlog("mono cache: cannot create %s", g_cachePath.c_str()); if (f) fclose(f); return; }
+    fclose(f);
+    good = head.size();
+  }
+  g_cacheBytes = good;
+  rlog("mono cache: %zu blocks loaded from disk (%zu KB)", g_disk.size(), good >> 10);
+  FILE* out = fopen(g_cachePath.c_str(), "ab");
+  if (!out) { rlog("mono cache: cannot open for writing"); return; }
+  std::thread([out] {
+    for (;;) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(500));
+      std::vector<u8> w;
+      { std::lock_guard<std::mutex> l(g_pendingM); w.swap(g_pending); }
+      if (w.empty()) continue;
+      if (fwrite(w.data(), 1, w.size(), out) != w.size() || fflush(out)) { rlog("mono cache: write failed (storage full?), not saving any more"); fclose(out); return; }
+    }
+  }).detach();
+}
+
+static void cacheAdd(u64 key, const Rec& r) {
+  if (!g_cacheBytes || g_cacheBytes >= kCacheMax) return;
+  std::vector<u8> p;
+  u32 ns = (u32)r.src.size(), nw = (u32)r.words.size(), nf = (u32)r.fixes.size();
+  put(p, &key, 8); put(p, &ns, 4); put(p, &nw, 4); put(p, &nf, 4);
+  put(p, r.src.data(), ns); put(p, r.words.data(), 4ull * nw);
+  for (auto& f : r.fixes) { put(p, &f.at, 4); p.push_back(f.stub); }
+  u32 n = (u32)p.size(), sum = checksum(p.data(), p.size());
+  std::lock_guard<std::mutex> l(g_pendingM);
+  put(g_pending, &n, 4); put(g_pending, &sum, 4); put(g_pending, p.data(), p.size());
+  g_cacheBytes += 8 + p.size();
+}
+
+// The record made from the bytes that are at key's address now, or null. Byte by byte with an early exit: the memory
+// behind a different, shorter block need not exist.
+static const Rec* cacheFind(u64 key) {
+  auto range = g_disk.equal_range(key);
+  for (auto it = range.first; it != range.second; ++it) {
+    const volatile u8* m = (const u8*)(key & ~kFpFlags);
+    size_t i = 0, n = it->second.src.size();
+    while (i < n && m[i] == it->second.src[i]) i++;
+    if (i == n) return &it->second;
+  }
+  return nullptr;
+}
+
+static Block place(u64 va, const Rec& r) {
+  size_t bytes = r.words.size() * 4;
+  size_t at = (g_dynUsed + 15) & ~size_t(15);
+  if (at + bytes > g_dynCap) fatal("run-time translation: out of code space (%zu blocks)", (size_t)g_nBlocks);
+  u8* dst = g_dyn + at;
+  g_dynUsed = at + bytes;
+  std::vector<u32> w = r.words;
+  for (auto& f : r.fixes) {
+    u64 target = (u64)g_stubs + (f.stub ? g_hookOff : g_dispatchOff);
+    int64_t off = ((int64_t)target - (int64_t)(dst + f.at * 4)) / 4;
+    if (off >= (1 << 25) || off < -(1 << 25)) fatal("run-time translation: stub out of range");
+    w[f.at] |= (uint32_t)off & 0x3FFFFFF;
+  }
+  memcpy(dst + g_dynDelta, w.data(), bytes);
+  __builtin___clear_cache((char*)(dst + g_dynDelta), (char*)(dst + g_dynDelta) + bytes);
+  __builtin___clear_cache((char*)dst, (char*)dst + bytes);
+  Block b; b.code = dst; b.bytes = bytes; b.va = va; b.src = r.src;
+  return b;
+}
+
+static Rec build(u64 key) {
   const u64 va = key & ~kFpFlags;
   // only called with g_dm held: the buffers are kept, an Insn is large and Mono makes many thousands of blocks
   static std::vector<Insn> xs;
@@ -67,10 +205,9 @@ static Block build(u64 key) {
   uint32_t lv = 0;
   for (size_t i = n; i-- > 0;) { live[i] = lv; uint32_t rd, w, k; flagsOf(xs[i], rd, w, k); lv = (lv & ~k) | rd; }
   Asm A;
-  struct Fix { size_t at; u64 target; };
-  std::vector<Fix> fixes;
-  u64 dispatch = (u64)g_stubs + g_dispatchOff, hook = (u64)g_stubs + g_hookOff;
-  auto toStub = [&](u64 stub, bool call) { fixes.push_back({A.pos(), stub}); A.w(call ? 0x94000000u : 0x14000000u); };
+  std::vector<Fixup> fixes;
+  const u8 dispatch = 0, hook = 1;
+  auto toStub = [&](u8 stub, bool call) { fixes.push_back({(u32)A.pos(), stub}); A.w(call ? 0x94000000u : 0x14000000u); };
   auto jumpTo = [&](u64 target, bool call) { A.movi(1, T1, target); toStub(dispatch, call); };
   int kind = key & kFpFlags ? KFp : KInt;
   // for jmp, jcc and falling through; not for calls and returns, after which the flags mean nothing
@@ -162,22 +299,9 @@ static Block build(u64 key) {
     }
   }
   if (!ended) branchTo(pc);
-  size_t bytes = A.c.size() * 4;
-  size_t at = (g_dynUsed + 15) & ~size_t(15);
-  if (at + bytes > g_dynCap) fatal("run-time translation: out of code space (%zu blocks)", (size_t)g_nBlocks);
-  u8* dst = g_dyn + at;
-  g_dynUsed = at + bytes;
-  for (auto& f : fixes) {
-    int64_t off = ((int64_t)f.target - (int64_t)(dst + f.at * 4)) / 4;
-    if (off >= (1 << 25) || off < -(1 << 25)) fatal("run-time translation: stub out of range");
-    A.c[f.at] |= (uint32_t)off & 0x3FFFFFF;
-  }
-  memcpy(dst + g_dynDelta, A.c.data(), bytes);
-  __builtin___clear_cache((char*)(dst + g_dynDelta), (char*)(dst + g_dynDelta) + bytes);
-  __builtin___clear_cache((char*)dst, (char*)dst + bytes);
   if (cfg.trace && va >= 0x1444e0000ull && g_nBlocks < 40) { std::string h; char t[4]; for (u64 q = va; q < pc; q++) { snprintf(t, sizeof t, "%02x", *(u8*)q); h += t; } rlog("new block %llx: %s", (unsigned long long)va, h.c_str()); }
-  Block b; b.code = dst; b.bytes = bytes; b.va = va; b.src.assign((u8*)va, (u8*)pc);
-  return b;
+  Rec r; r.src.assign((u8*)va, (u8*)pc); r.words.assign(A.c.begin(), A.c.end()); r.fixes = std::move(fixes);
+  return r;
 }
 
 // the last blocks asked for, for crash reports: shows where the code came from and where a register went bad
@@ -321,9 +445,20 @@ extern "C" void rt_dispatch(Ctx* c, u64 key) {
     rlog("rbp=%llx", (unsigned long long)c->gpr[5]);
     fatal("jump to bad address %llx", (unsigned long long)va);
   }
-  const Block* b = new Block(build(key));
+  const Block* b;
+  if (const Rec* saved = cacheFind(key)) {  // translated in an earlier run (or before Mono patched it back)
+    b = new Block(place(va, *saved));
+    g_diskHits.fetch_add(1, std::memory_order_relaxed);
+  } else {
+    auto t0 = std::chrono::steady_clock::now();
+    Rec r = build(key);
+    b = new Block(place(va, r));
+    g_jitNs.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count(), std::memory_order_relaxed);
+    g_jitBlocks.fetch_add(1, std::memory_order_relaxed);
+    cacheAdd(key, r);
+    if (g_cacheBytes) g_disk.emplace(key, std::move(r));
+  }
   g_nBlocks++;
-  if (cfg.trace && (g_nBlocks % 2000) == 0) rlog("run-time translation: %llu blocks, %llu translated again", (unsigned long long)g_nBlocks, (unsigned long long)g_nRetranslated);
   c->skip = (u64)b->code;
   g_blocks[key] = b;
   slot = {key, b};

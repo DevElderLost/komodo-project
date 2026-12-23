@@ -566,6 +566,8 @@ void Recomp::translate() {
 #define RC_BUILD_ID __DATE__ " " __TIME__
 #endif
 static const char kBuild[] = "komodo-rc1 " RC_BUILD_ID;
+// for the other cache (rt_dbt.cpp), which also holds output of this translator
+const char* rc_build() { return kBuild; }
 bool Recomp::saveCache(const std::string& path) {
   std::string tmp = path + ".tmp";
   FILE* f = fopen(tmp.c_str(), "wb");

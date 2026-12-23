@@ -116,11 +116,10 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     File files = getExternalFilesDir(null) != null ? getExternalFilesDir(null) : getFilesDir();
     File save = new File(files, "save");
     save.mkdirs();
-    // Unity's asset cache is kept between runs (building it again takes minutes). Only what an earlier crash left half done
-    // is removed. A file clearcache.txt in the game folder empties the whole cache.
+    // Unity's asset cache is kept until the app is removed (building it again takes minutes). Only what an earlier crash
+    // left half done is removed.
     File cache = new File(save, "Users/player/AppData/Roaming/Unity");
-    if (new File(dir, "clearcache.txt").exists()) deleteTree(cache);
-    else cleanCache(cache);
+    cleanCache(cache);
     String driverName = installDriver(dir);
     String driverDir = new File(getFilesDir(), "driver").getAbsolutePath() + "/";
     Runner.start(dir, save.getAbsolutePath(), files.getAbsolutePath(), h.getSurface(), trace, getApplicationInfo().nativeLibraryDir, driverDir, driverName, mode);
