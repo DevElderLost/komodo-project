@@ -500,6 +500,17 @@ static void dumpSource(size_t n) {
       rlog("source: %x at %llx (pointer at stack+%llx, value at byte %d of this dump)", v, (unsigned long long)at, (unsigned long long)(sp - t->ctx->gpr[4]), i - from);
       rlog("source hex: %s", hex);
       rlog("source txt: %s", txt);
+      // A hit outside the stack is game data: keep a larger piece, to find out which asset it is.
+      if (at < (u64)t->stack || at >= top) {
+        u64 lo = at, hi = at;
+        while (at - lo < 8192 && greadable(lo - 256)) lo -= 256;
+        while (hi - at < 8192 && greadable(hi + 256)) hi += 256;
+        std::string out = cfg.gameDir + "/crash_mem_" + std::to_string(hits) + ".bin";
+        if (FILE* f = fopen(out.c_str(), "wb")) {
+          fwrite((const void*)lo, 1, hi - lo, f); fclose(f);
+          rlog("source dump: %s, value at offset %llu", out.c_str(), (unsigned long long)(at - lo));
+        } else rlog("source dump: cannot write %s", out.c_str());
+      }
     }
   }
   if (!hits) rlog("source: no value near %zx behind the stack pointers", n);
