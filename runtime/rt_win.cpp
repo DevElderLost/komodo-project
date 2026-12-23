@@ -479,6 +479,8 @@ static void printRead(const char* tag, const ReadNote& r) {
 static void dumpSource(size_t n) {
   if (n > 0xFFFFFFFFu) return;
   Thread* t = self();
+  // a thread that ran out of memory while it was being attached has no context or stack yet
+  if (!t->ctx || !t->stack) { rlog("source: the thread has no guest stack yet"); return; }
   u64 top = (u64)t->stack + (2 << 20), seen[8];
   int hits = 0;
   for (u64 sp = t->ctx->gpr[4] & ~7ull; sp >= (u64)t->stack && sp < top && hits < 8; sp += 8) {
@@ -527,9 +529,8 @@ static void dumpReads(size_t n) {
 // What Unity does inside its asset cache, in order: a bundle that does not load from there was lost on one of these steps.
 static void cacheTrace(const char* op, const std::string& host, int result) {
   if (host.find("/Roaming/Unity/") == std::string::npos) return;
-  static std::atomic<int> n{0};
   size_t k = host.find("/Roaming/Unity/");
-  if (n++ < 500) rlog("cache: %s %d %s", op, result, host.c_str() + k + 15);
+  if (cfg.trace) rlog("cache: %s %d %s", op, result, host.c_str() + k + 15);
 }
 static u64 openFile(const std::string& p, u32 access, u32 sharing, u32 disp) {
   // write access is also GENERIC_ALL, FILE_WRITE_DATA and FILE_APPEND_DATA, not only GENERIC_WRITE

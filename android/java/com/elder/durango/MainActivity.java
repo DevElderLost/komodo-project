@@ -78,6 +78,12 @@ public class MainActivity extends Activity {
     low.setOnCheckedChangeListener((v, on) -> sp.edit().putBoolean("res960", on).apply());
     root.addView(low);
 
+    Switch full = new Switch(this);
+    full.setText("Semua log (diagnostik, lebih lambat)");
+    full.setChecked(sp.getBoolean("fulllog", false));
+    full.setOnCheckedChangeListener((v, on) -> sp.edit().putBoolean("fulllog", on).apply());
+    root.addView(full);
+
     modeInfo = new TextView(this);
     root.addView(modeInfo);
     path.addTextChangedListener(new TextWatcher() {
@@ -95,6 +101,7 @@ public class MainActivity extends Activity {
       i.putExtra("dir", path.getText().toString().trim());
       i.putExtra("mode", Mode.of(path.getText().toString().trim()));
       i.putExtra("res960", low.isChecked());
+      i.putExtra("trace", full.isChecked());
       startActivity(i);
     });
     root.addView(play);

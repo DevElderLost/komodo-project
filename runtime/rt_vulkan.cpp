@@ -15,6 +15,8 @@ u32 host_window_generation();                            // host: changes with e
 static u64 g_instance, g_device;
 static thread_local const char* t_vkCall;  // the Vulkan function this thread is in, for crash reports
 const char* rt_vulkan_call() { return t_vkCall; }
+static std::atomic<int> g_presents{0};
+int rt_vulkan_frames() { return g_presents.load(); }
 static std::mutex g_fnMutex;
 static std::unordered_map<std::string, void*> g_fnCache;
 typedef u64 (*Fn12)(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64);
@@ -225,6 +227,7 @@ void reg_vulkan() {
       if (strcmp(name, "vkQueuePresentKHR") && surfaceStale()) { c->gpr[0] = (u32)VK_SURFACE_LOST; return; }
       forward(c, name);
       logFailure(name, (int32_t)c->gpr[0]);
+      if (!strcmp(name, "vkQueuePresentKHR") && (int32_t)c->gpr[0] >= 0 && ++g_presents == 1) rlog("first frame");
       if ((int32_t)c->gpr[0] == 1000001003) c->gpr[0] = 0;
       if (!strcmp(name, "vkQueuePresentKHR") && info) {
         int32_t* each = *(int32_t* const*)(info + 56);

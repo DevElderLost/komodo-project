@@ -1,4 +1,5 @@
 #include "rt.h"
+#include <sys/mman.h>
 #include <atomic>
 #include <cstdarg>
 #include <cstdio>
@@ -36,8 +37,8 @@ void rlog(const char* f, ...) {
   static std::unordered_map<std::string, u32> seen;
   if (seen.size() > 20000) seen.clear();
   u32 times = ++seen[b];
-  if (times > 5) return;
-  if (times == 5) strncat(b, " (repeats are not logged)", sizeof b - strlen(b) - 1);
+  if (times > 5 && !cfg.trace) return;  // full log: every line
+  if (times == 5 && !cfg.trace) strncat(b, " (repeats are not logged)", sizeof b - strlen(b) - 1);
 #ifdef __ANDROID__
   __android_log_print(ANDROID_LOG_INFO, "komodo", "%s", b);
 #endif
@@ -53,11 +54,13 @@ static std::vector<const Shim*> g_shim;
 
 // ---- guest heap: size classes, four steps per doubling
 static const u64 ARENA = 0x200000000ull;
-static const size_t ARENA_SIZE = 3ull << 30;
+static const size_t ARENA_SIZE = 8ull << 30;  // address space only (MAP_NORESERVE)
+static const size_t BIG = 256 << 10;          // freed blocks from this size on give their pages back
 static u8* g_cur; static u8* g_end;
 static std::mutex g_heap;
 static std::vector<void*> g_free[200];
 struct Hdr { u64 size; u32 cls; u32 magic; };
+static size_t capOf(int c) { return c <= 4 ? c * 16 : (((size_t)64 << ((c - 5) / 4)) / 4) * (4 + (c - 4) - 4 * ((c - 5) / 4)); }
 void (*rt_on_oom)(size_t) = nullptr;  // says what led to an impossible request (set by rt_win.cpp)
 static int clsOf(size_t n, size_t& sz) {
   if (n <= 64) { int c = (int)((n + 15) / 16); sz = c * 16; return c; }
@@ -79,8 +82,15 @@ void* galloc(size_t n, size_t align) {
   std::lock_guard<std::mutex> l(g_heap);
   if (!g_cur) { g_cur = (u8*)host_reserve(ARENA, ARENA_SIZE); g_end = g_cur + ARENA_SIZE; }
   if (!g_free[c].empty()) { void* p = g_free[c].back(); g_free[c].pop_back(); ((Hdr*)p)[-1].size = n; return p; }
-  if (g_cur + sz + 16 > g_end && rt_on_oom) rt_on_oom(n);
-  if (g_cur + sz + 16 > g_end) fatal("guest heap exhausted (%zu bytes requested)", n);
+  if (g_cur + sz + 16 > g_end) {  // no new room: a freed block of a larger class is big enough too
+    for (int k = c + 1; k < 200; k++)
+      if (!g_free[k].empty()) { void* p = g_free[k].back(); g_free[k].pop_back(); ((Hdr*)p)[-1].size = n; return p; }
+    size_t idle = 0;
+    for (int k = 1; k < 200; k++) if (!g_free[k].empty()) idle += g_free[k].size() * capOf(k);
+    rlog("guest heap exhausted: %zu bytes requested, %zu MB handed out, %zu MB of that freed but in smaller blocks", n, (size_t)(g_cur - (u8*)ARENA) >> 20, idle >> 20);
+    if (rt_on_oom) rt_on_oom(n);
+    fatal("guest heap exhausted (%zu bytes requested)", n);
+  }
   Hdr* h = (Hdr*)g_cur;
   h->size = n; h->cls = c; h->magic = 0x6EA9;
   g_cur += sz + 16;
@@ -94,8 +104,12 @@ void gfree(void* p) {
   if (h->magic != 0x6EA9) { rlog("free of unknown block %p", p); return; }
 #ifndef __ANDROID__
   static const bool fill = getenv("RT_FILL");  // test: whatever still uses this block fails at once
-  if (fill) { size_t n = h->cls <= 4 ? h->cls * 16 : (((size_t)64 << ((h->cls - 4) / 4)) / 4) * (4 + (h->cls - 4) % 4); memset(p, 0xDD, n); }
+  if (fill) memset(p, 0xDD, capOf(h->cls));
 #endif
+  if (capOf(h->cls) >= BIG) {  // keep the address, return the RAM; the pages read as zero when used again
+    u64 from = ((u64)p + 4095) & ~4095ull, to = ((u64)p + capOf(h->cls)) & ~4095ull;
+    if (to > from) madvise((void*)from, to - from, MADV_DONTNEED);
+  }
   std::lock_guard<std::mutex> l(g_heap);
   g_free[h->cls].push_back(p);
 }

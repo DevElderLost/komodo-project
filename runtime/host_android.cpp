@@ -13,6 +13,7 @@
 #include <jni.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdlib.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <ucontext.h>
@@ -29,6 +30,7 @@ u32 dbt_report();
 u32 dbt_count();
 void rt_where();
 extern std::atomic<int> g_frames;
+int rt_vulkan_frames();  // rt_vulkan.cpp
 void dbt_names(u64 guestSp, u64 obj);
 void gles_names(std::vector<std::string>& dyn);
 void reg_gles();
@@ -120,7 +122,7 @@ static void* watchdog(void*) {
   u32 last = 0, still = 0;
   for (int i = 1; i <= 30; i++) {
     sleep(20);
-    rlog("---- after %d s: %d frames drawn", i * 20, g_frames.load());
+    rlog("---- after %d s: %d frames drawn", i * 20, g_frames.load() + rt_vulkan_frames());
     u32 n;
     if (i <= 4) { rt_where(); n = dbt_report(); }
     else if ((n = dbt_count()) != last) still = 0;
@@ -129,6 +131,12 @@ static void* watchdog(void*) {
     rlog("---- %u run-time dispatches so far", n);
   }
   return nullptr;
+}
+// Which library a host address belongs to, and where in it (for llvm-symbolizer)
+static void logWhere(const char* what, u64 a) {
+  Dl_info d;
+  if (dladdr((void*)a, &d) && d.dli_fname) rlog("%s is in %s +0x%llx (%s)", what, d.dli_fname, (unsigned long long)(a - (u64)d.dli_fbase), d.dli_sname ? d.dli_sname : "?");
+  else rlog("%s %llx is in no library", what, (unsigned long long)a);
 }
 static void onSignal(int s, siginfo_t* i, void* u) {
   static volatile sig_atomic_t entered = 0;
@@ -139,6 +147,8 @@ static void onSignal(int s, siginfo_t* i, void* u) {
   u64 bv = 0;
   if (!g && dbt_guest_of(m.pc, &bv)) rlog("crash in run-time translated code of the block at guest %llx", (unsigned long long)bv);
   rlog("CRASH signal %d code %d address %p pc %llx guest code %x (called from %x)", s, i->si_code, i->si_addr, (unsigned long long)m.pc, g, guestOf(m.regs[30]));
+  logWhere("pc", m.pc);
+  logWhere("lr", m.regs[30]);
   if (bv) dumpCrash(m);  // after the line above, so that it is in the log even if this fails
   _exit(139);
 }
@@ -155,8 +165,9 @@ static void* gameMain(void* p) {
   struct sigaction sa = {};
   sa.sa_sigaction = onSignal; sa.sa_flags = SA_SIGINFO | SA_NODEFER;
   for (int s : {SIGSEGV, SIGBUS, SIGILL, SIGFPE}) sigaction(s, &sa, nullptr);
-  cfg.gameDir = st->game; cfg.saveDir = st->save; cfg.trace = st->trace;
-  cfg.verbose = access((st->game + "/debug.txt").c_str(), F_OK) == 0;  // diagnostics, slower
+  cfg.gameDir = st->game; cfg.saveDir = st->save; cfg.trace = st->trace;  // trace: the "full log" switch
+  if (st->trace) { setenv("DXVK_LOG_LEVEL", "debug", 1); setenv("GL_CHECK", "1", 1); }
+  cfg.verbose = st->trace || access((st->game + "/debug.txt").c_str(), F_OK) == 0;  // diagnostics, slower
   rlog("Durango port (komodo), game folder %s, screen %dx%d, log file %s", st->game.c_str(), g_screenW, g_screenH, logPath.c_str());
   cfg.gles = st->mode == "opengles";
   rlog("mode: %s", st->mode.c_str());

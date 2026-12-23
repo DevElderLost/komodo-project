@@ -45,11 +45,22 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     // the game folder is where the log is written (it can be opened from a file manager); the app folder is the fallback
     logFile = inGame != null && inGame.getParentFile() != null && inGame.getParentFile().canWrite() ? inGame : new File(files, Mode.logName(mode));
     FrameLayout root = new FrameLayout(this);
-    SurfaceView sv = new SurfaceView(this);
+    final boolean res960 = getIntent().getBooleanExtra("res960", false);
+    root.setBackgroundColor(Color.BLACK);
+    // With 960x544 the view keeps that shape (black bars), otherwise Android stretches the picture over the whole screen.
+    SurfaceView sv = new SurfaceView(this) {
+      @Override protected void onMeasure(int ws, int hs) {
+        if (!res960) { super.onMeasure(ws, hs); return; }
+        int w = MeasureSpec.getSize(ws), h = MeasureSpec.getSize(hs);
+        if (w * 544 > h * 960) w = h * 960 / 544;
+        else h = w * 544 / 960;
+        setMeasuredDimension(w, h);
+      }
+    };
     sv.getHolder().addCallback(this);
     // The game sees a 960x544 screen and Android scales the picture up; touch positions are relative, so they need no change.
-    if (getIntent().getBooleanExtra("res960", false)) sv.getHolder().setFixedSize(960, 544);
-    root.addView(sv);
+    if (res960) sv.getHolder().setFixedSize(960, 544);
+    root.addView(sv, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT, Gravity.CENTER));
     log = new TextView(this);
     log.setTypeface(Typeface.MONOSPACE);
     log.setTextSize(9);
