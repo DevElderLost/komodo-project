@@ -125,6 +125,19 @@ static void dumpObject(const char* what, u64 p, int depth) {
   }
 }
 
+// A read command of UnityPlayer's AsyncReadManager: {path (string), ..., +0x28 buffer, +0x30 size, +0x38 offset, +0x40 status}
+// (status 0 done, 1 pending, 2 failed). The block reader does not look at the status, so a failed read leaves old bytes
+// in the buffer, which are then parsed as if they came from the file.
+static void logCommand(const char* what, u64 cmd, long long got) {
+  if (!greadable(cmd) || !greadable(cmd + 0x47)) return;
+  const u64* q = (const u64*)cmd;
+  u64 name = q[0] ? q[0] : cmd + 8;
+  char path[300] = "?";
+  if (greadable(name) && greadable(name + 299)) snprintf(path, sizeof path, "%s", (const char*)name);
+  rlog("async read %s: %s offset %llu size %llu got %lld status %u buffer %llx error %u", what, path, (unsigned long long)q[7],
+       (unsigned long long)q[6], got, *(const u32*)(cmd + 0x40), (unsigned long long)q[5], (unsigned)self()->err);
+}
+
 static void readerProbe(Ctx* c) {
   struct Read { u64 pos, cacher; u32 len; };
   static thread_local Read ring[64];
@@ -141,7 +154,10 @@ static void readerProbe(Ctx* c) {
     rlog("reader: pos %llu len %u cacher %llx", (unsigned long long)e.pos, e.len, (unsigned long long)e.cacher);
   }
   if (greadable(cacher)) rlog("cacher vtable: UnityPlayer+%llx", (unsigned long long)(*(const u64*)cacher - Recomp::BASE - 0xb0000));
-  dumpObject("o", cacher, 2);
+  for (int i = 0; i < 2 && greadable(cacher) && greadable(cacher + 0x130); i++) {  // the two block buffers of the cacher
+    rlog("cacher slot %d holds block %d", i, *(const int*)(cacher + 0x58 + i * 16));
+    logCommand("slot", cacher + 0x70 + i * 0x60, -1);
+  }
   u64 bytes = cursor - start;
   if (bytes > 65536 || !greadable(start) || !greadable(cursor)) return;
   std::string out = cfg.gameDir + "/crash_reader.bin";
@@ -154,6 +170,10 @@ static void readerProbe(Ctx* c) {
 void rt_emulate(Ctx* c, u32 id) {
   switch (id) {
     case 1: readerProbe(c); break;
+    case 2: logCommand("open failed (sync)", c->gpr[6], -1); break;
+    case 3: if (c->gpr[0] != ((const u64*)c->gpr[6])[6]) logCommand("short (sync)", c->gpr[6], (long long)c->gpr[0]); break;
+    case 4: logCommand("open failed (thread)", c->gpr[7], -1); break;
+    case 5: if (c->gpr[0] != ((const u64*)c->gpr[7])[6]) logCommand("short (thread)", c->gpr[7], (long long)c->gpr[0]); break;
     case 0xF001: cpuid(c); break;
     case 0xF002: c->gpr[4] -= 8; *(u64*)c->gpr[4] = 0x202 | t_idBit; break;                       // pushfq: IF and bit 1, no arithmetic flags
     case 0xF003: t_idBit = *(u64*)c->gpr[4] & 0x200000; c->gpr[4] += 8; break;                    // popfq
