@@ -2,6 +2,7 @@
 // the thunk calls the host function with the first twelve arguments. The Win32 parts become their Android counterparts.
 #include "rt.h"
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -60,6 +61,23 @@ static void forward(Ctx* c, const char* name) {
   c->gpr[0] = ((Fn12)f)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11]);
   t_vkCall = nullptr;
 }
+// ---- stall report: a frame that takes too long is logged with what was compiled during it
+void dbt_stats(u64& blocks, u64& ns);  // rt_dbt.cpp
+static std::atomic<u64> g_shaders{0}, g_pipes{0}, g_pipeNs{0};
+static u64 nowNs() { return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+static void frameDone() {
+  static std::mutex m;
+  static u64 last, blocks, jitNs, shaders, pipes, pipeNs;
+  std::lock_guard<std::mutex> l(m);
+  u64 now = nowNs(), b, j, s = g_shaders.load(), p = g_pipes.load(), pn = g_pipeNs.load();
+  dbt_stats(b, j);
+  if (last && now - last > 150000000ull)
+    rlog("stall: frame %d took %llu ms | code translation: %llu blocks, %llu ms | shader modules: %llu | pipelines: %llu, %llu ms (all threads)",
+         g_presents.load(), (unsigned long long)((now - last) / 1000000), (unsigned long long)(b - blocks), (unsigned long long)((j - jitNs) / 1000000),
+         (unsigned long long)(s - shaders), (unsigned long long)(p - pipes), (unsigned long long)((pn - pipeNs) / 1000000));
+  last = now; blocks = b; jitNs = j; shaders = s; pipes = p; pipeNs = pn;
+}
+
 static u64 thunkOf(const char* name) {
   static std::unordered_map<std::string, u32> dyn;
   static std::mutex m;
@@ -114,6 +132,15 @@ void reg_vulkan() {
   extern const char* const kVulkanNames[];
   for (const char* const* n = kVulkanNames; *n; n++) { std::string name = *n; raw(*n, [name](Ctx* c) { forward(c, name.c_str()); }); }
 
+  for (const char* name : {"vkCreateGraphicsPipelines", "vkCreateComputePipelines"})
+    raw(name, [name](Ctx* c) {
+      u32 n = (u32)getArg<u64>(c, 2);
+      u64 t0 = nowNs();
+      forward(c, name);
+      g_pipeNs += nowNs() - t0;
+      g_pipes += n;
+    });
+  raw("vkCreateShaderModule", [](Ctx* c) { forward(c, "vkCreateShaderModule"); g_shaders++; });
   raw("vkGetInstanceProcAddr", [](Ctx* c) {
     const char* n = getArg<const char*>(c, 1);
     u64 t = n ? thunkOf(n) : 0;
@@ -227,7 +254,10 @@ void reg_vulkan() {
       if (strcmp(name, "vkQueuePresentKHR") && surfaceStale()) { c->gpr[0] = (u32)VK_SURFACE_LOST; return; }
       forward(c, name);
       logFailure(name, (int32_t)c->gpr[0]);
-      if (!strcmp(name, "vkQueuePresentKHR") && (int32_t)c->gpr[0] >= 0 && ++g_presents == 1) rlog("first frame");
+      if (!strcmp(name, "vkQueuePresentKHR") && (int32_t)c->gpr[0] >= 0) {
+        if (++g_presents == 1) rlog("first frame");
+        frameDone();
+      }
       if ((int32_t)c->gpr[0] == 1000001003) c->gpr[0] = 0;
       if (!strcmp(name, "vkQueuePresentKHR") && info) {
         int32_t* each = *(int32_t* const*)(info + 56);

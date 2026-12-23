@@ -15,6 +15,7 @@
 #include <signal.h>
 #include <stdlib.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <ucontext.h>
 #include <unistd.h>
@@ -198,6 +199,14 @@ static void* gameMain(void* p) {
   rlog("Durango port (komodo), game folder %s, screen %dx%d, log file %s", st->game.c_str(), g_screenW, g_screenH, logPath.c_str());
   cfg.gles = st->mode == "opengles";
   rlog("mode: %s", st->mode.c_str());
+  {  // Mesa (Turnip) keeps compiled shaders on disk, so that they are not compiled again at every start. An app has no HOME, so name the folder.
+    const std::string dir = st->files + "/shader_cache";
+    if (mkdir(dir.c_str(), 0700) && errno != EEXIST) rlog("shader cache: cannot create %s: %s", dir.c_str(), strerror(errno));
+    setenv("MESA_SHADER_CACHE_DIR", dir.c_str(), 0);
+    setenv("MESA_SHADER_CACHE_DISABLE", "false", 0);
+    setenv("MESA_SHADER_CACHE_MAX_SIZE", "512M", 0);
+    rlog("shader cache: %s", getenv("MESA_SHADER_CACHE_DIR"));
+  }
   loadEnvFile(st->game + "/env.txt");  // before DXVK and the Vulkan driver are loaded; wins over the "full log" defaults
   std::string report;
   auto mods = findGameModules(st->game, report, cfg.gles);

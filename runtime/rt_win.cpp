@@ -1,6 +1,9 @@
 // The Windows functions that the game and its libraries import. Filled in as the game asks for them (see tools/dev.sh).
 #include "rt.h"
 #include "rt_share.h"
+#include <climits>
+#include <linux/futex.h>
+#include <sys/syscall.h>
 #include <set>
 #include <sys/random.h>
 #include <algorithm>
@@ -136,7 +139,36 @@ static u32 waitMany(u32 n, u64* hs, int all, u32 ms) {
 // ---- critical sections and slim locks are keyed by their address
 static std::mutex g_lm;
 static std::map<u64, std::recursive_mutex*> g_locks;
-static std::recursive_mutex* lockOf(u64 p) { std::lock_guard<std::mutex> l(g_lm); auto& m = g_locks[p]; if (!m) m = new std::recursive_mutex; return m; }
+// A mutex is never removed from the map, so each thread may remember it and skip the global lock next time.
+static std::recursive_mutex* lockOf(u64 p) {
+  static thread_local struct { u64 p; std::recursive_mutex* m; } cache[256];
+  auto& c = cache[(p >> 3 ^ p >> 11) & 255];
+  if (c.p == p && c.m) return c.m;
+  std::lock_guard<std::mutex> l(g_lm);
+  auto& m = g_locks[p];
+  if (!m) m = new std::recursive_mutex;
+  c = {p, m};
+  return m;
+}
+
+// ---- condition variables: the guest's CONDITION_VARIABLE (zero when new) holds a wake counter that threads sleep on (futex).
+// DXVK's threads hand work to each other through these; polling here delays every hand-off and keeps the cores busy.
+static void cvWake(u64 cv, int n) {
+  __atomic_fetch_add((u32*)cv, 1, __ATOMIC_SEQ_CST);
+  syscall(SYS_futex, (u32*)cv, FUTEX_WAKE_PRIVATE, n, nullptr, nullptr, 0);
+}
+static int cvSleep(u64 cv, u64 lock, u32 ms) {
+  auto* m = lockOf(lock);
+  u32 seq = __atomic_load_n((u32*)cv, __ATOMIC_SEQ_CST);  // read before unlocking, so that no wake is lost
+  m->unlock();
+  // an endless wait still returns after 100 ms: Windows allows spurious wakeups, and it guards against a wake that bypasses cvWake
+  u32 wait = ms == 0xFFFFFFFFu ? 100 : ms;
+  timespec t{(time_t)(wait / 1000), (long)(wait % 1000) * 1000000};
+  bool timedOut = syscall(SYS_futex, (u32*)cv, FUTEX_WAIT_PRIVATE, seq, &t, nullptr, 0) == -1 && errno == ETIMEDOUT;
+  m->lock();
+  if (timedOut && ms != 0xFFFFFFFFu) { self()->err = 1460; return 0; }  // ERROR_TIMEOUT
+  return 1;
+}
 
 // ---- memory
 static std::mutex g_vm;
@@ -993,10 +1025,10 @@ static void reg_win2() {
   DEF("FindClose", [](u64 h) -> int { std::lock_guard<std::mutex> l(findM); finds.erase(h); return 1; });
   // synchronisation, second part
   DEF("InitializeConditionVariable", [](u64 p) { *(u64*)p = 0; });
-  DEF("WakeConditionVariable", [](u64) {});
-  DEF("WakeAllConditionVariable", [](u64) {});
-  DEF("SleepConditionVariableSRW", [](u64, u64 l, u32 ms, u32) -> int { lockOf(l)->unlock(); usleep(ms == 0xFFFFFFFFu ? 1000 : std::min(ms, 5u) * 1000); lockOf(l)->lock(); return 1; });
-  DEF("SleepConditionVariableCS", [](u64, u64 l, u32 ms) -> int { lockOf(l)->unlock(); usleep(ms == 0xFFFFFFFFu ? 1000 : std::min(ms, 5u) * 1000); lockOf(l)->lock(); return 1; });
+  DEF("WakeConditionVariable", [](u64 p) { cvWake(p, 1); });
+  DEF("WakeAllConditionVariable", [](u64 p) { cvWake(p, INT_MAX); });
+  DEF("SleepConditionVariableSRW", [](u64 cv, u64 l, u32 ms, u32) -> int { return cvSleep(cv, l, ms); });
+  DEF("SleepConditionVariableCS", [](u64 cv, u64 l, u32 ms) -> int { return cvSleep(cv, l, ms); });
   DEF("InitOnceExecuteOnce", [](u64* once, u64 fn, u64 param, u64* ctx) -> int { if (*once) return 1; u64 r = guest_call(fn, {(u64)once, param, (u64)ctx}); if (r) *once = 1; return r != 0; });
   DEF("InitOnceBeginInitialize", [](u64* once, u32, int* pending, u64*) -> int { *pending = *once ? 0 : 1; return 1; });
   DEF("InitOnceComplete", [](u64* once, u32, u64) -> int { *once = 1; return 1; });
