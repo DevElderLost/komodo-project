@@ -4,7 +4,6 @@
 #include "rt.h"
 #include "../recomp/emit.h"
 #include <atomic>
-#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -26,13 +25,11 @@ static u8 *g_stubs, *g_dyn;
 static size_t g_dynUsed, g_dynCap;
 static u32 g_dispatchOff, g_hookOff;
 static u64 g_nBlocks, g_nRetranslated;
-static std::atomic<u64> g_jitBlocks{0}, g_jitNs{0};  // for the stall report (rt_vulkan.cpp)
-void dbt_stats(u64& blocks, u64& ns) { blocks = g_jitBlocks.load(); ns = g_jitNs.load(); }
 ptrdiff_t g_dynDelta = 0;  // where the code is written, relative to where it runs (non zero when the phone refuses memory that is writable and executable)
 
 void dbt_init(u8* code, u8* dyn, size_t cap, const Recomp& r) {
   g_stubs = code; g_dyn = dyn; g_dynCap = cap; g_dynUsed = 0; g_dispatchOff = r.dispatchOff; g_hookOff = r.hookOff;
-  g_blocks.reserve(1 << 19);  // no rehash while every thread waits for the lock
+  g_blocks.reserve(1 << 16);  // no rehash while every thread waits for the lock
 }
 
 static bool isJccX(const Insn& x) { return x.i.meta.category == ZYDIS_CATEGORY_COND_BR; }
@@ -324,11 +321,8 @@ extern "C" void rt_dispatch(Ctx* c, u64 key) {
     rlog("rbp=%llx", (unsigned long long)c->gpr[5]);
     fatal("jump to bad address %llx", (unsigned long long)va);
   }
-  auto t0 = std::chrono::steady_clock::now();
   const Block* b = new Block(build(key));
   g_nBlocks++;
-  g_jitBlocks.fetch_add(1, std::memory_order_relaxed);
-  g_jitNs.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count(), std::memory_order_relaxed);
   if (cfg.trace && (g_nBlocks % 2000) == 0) rlog("run-time translation: %llu blocks, %llu translated again", (unsigned long long)g_nBlocks, (unsigned long long)g_nRetranslated);
   c->skip = (u64)b->code;
   g_blocks[key] = b;
