@@ -475,18 +475,17 @@ static void printRead(const char* tag, const ReadNote& r) {
 }
 // Where did the size come from? Looks for a 32-bit value just below it, behind every pointer on the guest stack
 // (a reader's cursor points right after what it has read), and prints the bytes around it.
-// /proc/self/mem: a stack word that is no pointer gives a read error instead of a crash.
+// Only memory of the game is read (greadable): an app on Android may not open /proc/self/mem.
 static void dumpSource(size_t n) {
   if (n > 0xFFFFFFFFu) return;
-  int mem = open("/proc/self/mem", O_RDONLY);
-  if (mem < 0) { rlog("source: cannot open /proc/self/mem"); return; }
   Thread* t = self();
   u64 top = (u64)t->stack + (2 << 20), seen[8];
   int hits = 0;
   for (u64 sp = t->ctx->gpr[4] & ~7ull; sp >= (u64)t->stack && sp < top && hits < 8; sp += 8) {
     u64 p = *(u64*)sp;
+    if (p < 0x10000 || !greadable(p - 192) || !greadable(p + 63)) continue;
     unsigned char b[256];
-    if (p < 0x10000 || pread(mem, b, sizeof b, (off_t)(p - 192)) != (ssize_t)sizeof b) continue;
+    memcpy(b, (const void*)(p - 192), sizeof b);
     for (int i = 0; i + 4 <= (int)sizeof b && hits < 8; i++) {
       u32 v; memcpy(&v, b + i, 4);
       if (v > n || n - v > 64) continue;
@@ -504,7 +503,6 @@ static void dumpSource(size_t n) {
     }
   }
   if (!hits) rlog("source: no value near %zx behind the stack pointers", n);
-  close(mem);
 }
 static void dumpReads(size_t n) {
   unsigned end = g_readCount, start = end > 24 ? end - 24 : 0;
