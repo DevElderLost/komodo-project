@@ -106,6 +106,25 @@ extern "C" void rt_x87(Ctx* c, u32 op, u64 addr) {
 // Hook 1, on UnityPlayer's string reader right after it read the 4-byte length (eax): rsi+0x18 is the file reader
 // {cursor, block start, block end, cacher, int block number, block size}. The last reads of every thread are kept; a length
 // that cannot be true prints them, so the log shows where the reading position went wrong.
+// The object that fills the blocks: its class (vtable as an offset in UnityPlayer.dll), its fields, and the text behind
+// its pointers (two levels), where the file name is found.
+static void dumpObject(const char* what, u64 p, int depth) {
+  if (p < 0x10000 || (p & 7) || !greadable(p) || !greadable(p + 255)) return;
+  const u64* q = (const u64*)p;
+  char line[1200]; int k = 0;
+  for (int i = 0; i < 16; i++) k += snprintf(line + k, sizeof line - k, " %llx", (unsigned long long)q[i]);
+  char txt[257];
+  for (int i = 0; i < 256; i++) { u8 b = ((const u8*)p)[i]; txt[i] = b >= 32 && b < 127 ? (char)b : '.'; }
+  txt[256] = 0;
+  rlog("cacher %s at %llx:%s", what, (unsigned long long)p, line);
+  rlog("cacher %s text: %s", what, txt);
+  if (depth <= 0) return;
+  for (int i = 0; i < 16; i++) {
+    char name[64]; snprintf(name, sizeof name, "%s.%x", what, i * 8);
+    dumpObject(name, q[i], depth - 1);
+  }
+}
+
 static void readerProbe(Ctx* c) {
   struct Read { u64 pos, cacher; u32 len; };
   static thread_local Read ring[64];
@@ -121,6 +140,8 @@ static void readerProbe(Ctx* c) {
     const Read& e = ring[i % 64];
     rlog("reader: pos %llu len %u cacher %llx", (unsigned long long)e.pos, e.len, (unsigned long long)e.cacher);
   }
+  if (greadable(cacher)) rlog("cacher vtable: UnityPlayer+%llx", (unsigned long long)(*(const u64*)cacher - Recomp::BASE - 0xb0000));
+  dumpObject("o", cacher, 2);
   u64 bytes = cursor - start;
   if (bytes > 65536 || !greadable(start) || !greadable(cursor)) return;
   std::string out = cfg.gameDir + "/crash_reader.bin";
