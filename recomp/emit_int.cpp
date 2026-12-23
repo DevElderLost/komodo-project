@@ -4,12 +4,15 @@
 #define I(n) case ZYDIS_MNEMONIC_##n
 void a64_range() { fprintf(stderr, "branch out of range\n"); abort(); }
 
-bool decode(const uint8_t* p, size_t n, Insn& x) {
+static const ZydisDecoder* decoder() {
   static ZydisDecoder dec;
   static bool init = (ZydisDecoderInit(&dec, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64), true);
   (void)init;
-  return ZYAN_SUCCESS(ZydisDecoderDecodeFull(&dec, p, n, &x.i, x.o));
+  return &dec;
 }
+bool decode(const uint8_t* p, size_t n, Insn& x) { return ZYAN_SUCCESS(ZydisDecoderDecodeFull(decoder(), p, n, &x.i, x.o)); }
+bool decodeInsn(const uint8_t* p, size_t n, Insn& x, ZydisDecoderContext& ctx) { return ZYAN_SUCCESS(ZydisDecoderDecodeInstruction(decoder(), &ctx, p, n, &x.i)); }
+bool decodeOperands(Insn& x, const ZydisDecoderContext& ctx) { return ZYAN_SUCCESS(ZydisDecoderDecodeOperands(decoder(), &ctx, &x.i, x.o, x.i.operand_count)); }
 static uint32_t cvtf(uint32_t f) {
   return (f & ZYDIS_CPUFLAG_CF ? FC : 0) | (f & ZYDIS_CPUFLAG_ZF ? FZ : 0) | (f & ZYDIS_CPUFLAG_SF ? FS : 0) | (f & ZYDIS_CPUFLAG_OF ? FO : 0) | (f & ZYDIS_CPUFLAG_PF ? FP : 0);
 }

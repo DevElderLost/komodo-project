@@ -2,6 +2,8 @@
 #include "recomp.h"
 #include "emit.h"
 #include <algorithm>
+#include <atomic>
+#include <thread>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -13,6 +15,20 @@ static bool isTerm(const Insn& x) {
 }
 template <class T> static T rdv(const std::vector<uint8_t>& v, size_t o) { T t{}; if (o + sizeof(T) <= v.size()) memcpy(&t, &v[o], sizeof(T)); return t; }
 typedef uint16_t u16; typedef uint32_t u32; typedef uint64_t u64;
+
+// Runs f(part) for every part on all cores. Parts are handed out one by one, so a slow core does not hold up the fast ones.
+// The results do not depend on the number of threads. RC_THREADS overrides it (testing).
+template <class F> static void parallelParts(size_t parts, F f) {
+  unsigned t = std::thread::hardware_concurrency();
+  if (const char* e = getenv("RC_THREADS")) t = (unsigned)atoi(e);
+  t = std::max(1u, std::min(t, 8u));
+  std::atomic<size_t> next{0};
+  auto run = [&] { for (size_t k; (k = next.fetch_add(1)) < parts;) f(k); };
+  std::vector<std::thread> th;
+  for (unsigned i = 1; i < t; i++) th.emplace_back(run);
+  run();
+  for (auto& x : th) x.join();
+}
 
 bool Recomp::single(const uint8_t* b, int n, u32 rva, u32 liveOut, std::vector<u32>& out, int& kind, int& len, u32& writes) {
   Insn x;
@@ -44,7 +60,9 @@ bool Recomp::load(const std::vector<std::string>& paths, std::string& err) {
     fclose(f);
     if (got != d.size() || d.size() < 0x400 || d[0] != 'M' || d[1] != 'Z') { err = "not a PE file: " + p; return false; }
     for (int i = 0; i < 8; i++) fp = (fp ^ ((d.size() >> (8 * i)) & 0xff)) * 1099511628211ull;
-    for (uint8_t c : d) fp = (fp ^ c) * 1099511628211ull;
+    size_t h = 0;
+    for (; h + 8 <= d.size(); h += 8) { u64 w; memcpy(&w, &d[h], 8); fp = (fp ^ w) * 1099511628211ull; fp ^= fp >> 29; }  // 8 bytes a step
+    for (; h < d.size(); h++) fp = (fp ^ d[h]) * 1099511628211ull;
     u32 pe = rdv<u32>(d, 0x3c);
     if (rdv<u32>(d, pe) != 0x4550 || rdv<u16>(d, pe + 4) != 0x8664) { err = "not an x64 PE: " + p; return false; }
     u32 opt = pe + 24, ns = rdv<u16>(d, pe + 6), so = opt + rdv<u16>(d, pe + 20);
@@ -216,6 +234,7 @@ void Recomp::translate() {
     }
   };
   Insn x, tmp;
+  ZydisDecoderContext ctx;
   while (!work.empty()) {
     u32 r = work.back();
     work.pop_back();
@@ -224,16 +243,20 @@ void Recomp::translate() {
     while (inText(r) && !seen[r]) {
       seen[r] = 1;
       order.push_back(r);
-      if (!decode(&image[r], 15, x)) break;
+      if (!decodeInsn(&image[r], 15, x, ctx)) break;
+      // only relative operands (branches, rip-relative lea) and the register of a jmp are looked at here
+      const bool ops = (x.i.attributes & ZYDIS_ATTRIB_IS_RELATIVE) || x.i.mnemonic == ZYDIS_MNEMONIC_JMP;
+      if (ops && !decodeOperands(x, ctx)) break;
       hist[hn++ & 15] = r;
       u32 nx = r + x.i.length;
       const Module* m = nullptr;
       for (auto& q : mods) if (q.codeEnd(r)) m = &q;
-      for (int k = 0; k < x.i.operand_count_visible; k++) {
+      for (int k = 0; ops && k < x.i.operand_count_visible; k++) {
         auto& o = x.o[k];
         if (o.type == ZYDIS_OPERAND_TYPE_MEMORY && o.mem.base == ZYDIS_REGISTER_RIP && x.i.mnemonic == ZYDIS_MNEMONIC_LEA) {
           u64 t = (u64)(int64_t)(nx + o.mem.disp.value);
-          if (inText(t) && decode(&image[t], 15, tmp)) add(t);
+          ZydisDecoderContext c2;
+          if (inText(t) && decodeInsn(&image[t], 15, tmp, c2)) add(t);
         }
         if (o.type == ZYDIS_OPERAND_TYPE_IMMEDIATE && o.imm.is_relative) add((u64)(int64_t)(nx + o.imm.value.s));
       }
@@ -250,10 +273,18 @@ void Recomp::translate() {
 
   std::vector<Node> nd(n);
   std::vector<uint8_t> fr(n), fw(n), fk(n), lo(n, 0), li(n, 0), bad(n, 0), isFp(n, 0);
-  for (size_t i = 0; i < n; i++) {
+  const size_t kStep = 16384;  // nodes per part: every node is worked on by itself
+  parallelParts((n + kStep - 1) / kStep, [&](size_t part) {
+  Insn x;
+  ZydisDecoderContext ctx;
+  for (size_t i = part * kStep; i < std::min(n, (part + 1) * kStep); i++) {
     Node& q = nd[i];
     q = {order[i], order[i] + 1, 0, true, false, false};
-    if (!decode(&image[q.rva], 15, x)) { bad[i] = 1; continue; }
+    if (!decodeInsn(&image[q.rva], 15, x, ctx)) { bad[i] = 1; continue; }
+    // operands: the targets of branches, and the count of the shifts (flagsOf)
+    auto m0 = x.i.mnemonic;
+    if ((isTerm(x) || isJcc(x) || isCall(x) || m0 == ZYDIS_MNEMONIC_SHL || m0 == ZYDIS_MNEMONIC_SHR || m0 == ZYDIS_MNEMONIC_SAR || m0 == ZYDIS_MNEMONIC_ROL || m0 == ZYDIS_MNEMONIC_ROR) &&
+        !decodeOperands(x, ctx)) { bad[i] = 1; continue; }
     q.next = q.rva + x.i.length;
     u32 a, b, c;
     flagsOf(x, a, b, c);
@@ -263,6 +294,7 @@ void Recomp::translate() {
     isFp[i] = mn == ZYDIS_MNEMONIC_COMISS || mn == ZYDIS_MNEMONIC_UCOMISS || mn == ZYDIS_MNEMONIC_COMISD || mn == ZYDIS_MNEMONIC_UCOMISD;
     if ((q.term || q.jcc || q.call) && x.o[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE && x.o[0].imm.is_relative) q.target = (u32)(q.next + x.o[0].imm.value.s);
   }
+  });
   for (bool ch = true; ch;) {  // backward: which flags are needed later
     ch = false;
     for (size_t k = n; k-- > 0;) {
@@ -360,107 +392,153 @@ void Recomp::translate() {
   std::vector<size_t> thunk;
   for (size_t i = 0; i < imports.size(); i++) { thunk.push_back(A.pos()); A.movi(0, T1, i); size_t b = A.b(); A.patch(b, hostStub); }
 
-  auto indirect = [&](bool call) {  // guest target in x17
-    A.addsub(1, 1, 0, S0, T1, IB);
-    static_assert(SPAN == 1u << 26, "the generated indirect jump check shifts by log2(SPAN)");
-    A.lsr(1, T0, S0, 26);
-    size_t b1 = A.cbz(1, 1, T0);
-    A.lsr_(2, 0, 1, T0, TB, S0, 1);
-    size_t b2 = A.cbz(0, 0, T0), dn = 0;
-    A.addsub(1, 0, 0, T0, CB, T0);
-    A.w((call ? BLR : BR) | T0 << 5);
-    if (call) dn = A.b();
-    A.here(b1); A.here(b2);
-    size_t t = call ? A.bl() : A.b();
-    A.patch(t, dispatchStub);
-    if (call) A.here(dn);
+  // Every instruction is emitted by itself, so parts of the program are emitted side by side and then put in a row.
+  // Positions inside a part are relative to it; branches to the stubs are patched when the part has its place.
+  struct Part {
+    Asm A;
+    std::vector<Fix> fix;
+    std::map<u32, size_t> alt;
+    std::vector<std::pair<size_t, size_t>> stubs;  // (branch in the part, stub in the common code)
+    std::vector<u32> missRva;
+    std::map<std::string, int> missing;
+    size_t unhandled = 0, conflicts = 0;
   };
-  auto cbranch = [&](int c, u32 t, u32 r) {
-    if (std::abs((int64_t)t - (int64_t)r) < 60000) fix.push_back({A.bc(c), t});
-    else { size_t s = A.bc(inv(c)); fix.push_back({A.b(), t}); A.here(s); }
-  };
-  auto emitJcc = [&](Node& q, ZydisMnemonic M, int kind) {
-    if (M == ZYDIS_MNEMONIC_JRCXZ || M == ZYDIS_MNEMONIC_JECXZ) { size_t s = A.cbz(M == ZYDIS_MNEMONIC_JRCXZ, 1, 1); fix.push_back({A.b(), q.target, kind}); A.here(s); return true; }
-    int cc = Emit::ccOf(M), c = cc < 0 ? -1 : Emit::map(kind, cc);
-    if (c == -1) return false;
-    size_t f0 = fix.size();
-    if (c >= 0) cbranch(c, q.target, q.rva);
-    else if (c == -2) { cbranch(EQ, q.target, q.rva); cbranch(VS, q.target, q.rva); }
-    else { size_t s1 = A.bc(EQ), s2 = A.bc(VS); fix.push_back({A.b(), q.target}); A.here(s1); A.here(s2); }
-    for (; f0 < fix.size(); f0++) fix[f0].kind = kind;
-    return true;
-  };
-  for (size_t i = 0; i < n; i++) {
-    Node& q = nd[i];
-    off[i] = u32(A.pos());
-    if (bad[i]) { A.w(0xD4200000u | 0xBAD << 5); continue; }
-    decode(&image[q.rva], 15, x);
-    auto M = x.i.mnemonic;
-    int kind = ki[i] == KNone ? KInt : ki[i];
-    auto miss = [&] {
-      st.missing[ZydisMnemonicGetString(M)]++; st.unhandled++; missRva.push_back(q.rva);
-      A.movi(1, T1, q.rva); A.addsub(1, 0, 0, T1, IB, T1);
-      size_t t = A.bl(); A.patch(t, trapStub);
+  std::vector<Part> parts((n + kStep - 1) / kStep);
+  parallelParts(parts.size(), [&](size_t pn) {
+    Part& part = parts[pn];
+    Asm& A = part.A;
+    auto& fix = part.fix;
+    auto& alt = part.alt;
+    auto& stubs = part.stubs;
+    const size_t from = pn * kStep, to = std::min(n, from + kStep);
+    A.c.reserve((to - from) * 3);
+    Insn x;
+    auto indirect = [&](bool call) {  // guest target in x17
+      A.addsub(1, 1, 0, S0, T1, IB);
+      static_assert(SPAN == 1u << 26, "the generated indirect jump check shifts by log2(SPAN)");
+      A.lsr(1, T0, S0, 26);
+      size_t b1 = A.cbz(1, 1, T0);
+      A.lsr_(2, 0, 1, T0, TB, S0, 1);
+      size_t b2 = A.cbz(0, 0, T0), dn = 0;
+      A.addsub(1, 0, 0, T0, CB, T0);
+      A.w((call ? BLR : BR) | T0 << 5);
+      if (call) dn = A.b();
+      A.here(b1); A.here(b2);
+      size_t t = call ? A.bl() : A.b();
+      stubs.push_back({t, dispatchStub});
+      if (call) A.here(dn);
     };
-    if (M == ZYDIS_MNEMONIC_CPUID || M == ZYDIS_MNEMONIC_PUSHFQ || M == ZYDIS_MNEMONIC_POPFQ) {  // the runtime emulates these, see rt_emu.cpp
-      u32 id = M == ZYDIS_MNEMONIC_CPUID ? 0xF001 : M == ZYDIS_MNEMONIC_PUSHFQ ? 0xF002 : 0xF003;
-      A.w(0xD53B4200u | S0); A.mov(1, S1, LR); A.movi(0, T1, 0x10000 + id);  // keep the flags and the return address
-      size_t s = A.bl(); A.patch(s, hookStub);
-      A.w(0xD51B4200u | S0); A.mov(1, LR, S1);
-      continue;
-    }
-    bool conflict = ki[i] == KBad && fr[i];
-    if (auto h = hookAt.find(q.rva); h != hookAt.end() && !conflict) {
-      A.lsu(3, 0, 1, T1, CX, 0x1B8); A.lsu(2, 0, 1, T1, T1, h->second->id * 4);
-      size_t off1 = A.cbz(0, 0, T1);
-      A.w(0xD53B4200u | S0); A.mov(1, S1, LR); A.movi(0, T1, 0x10000 + h->second->id);  // keep the flags and the return address
-      size_t s = A.bl(); A.patch(s, hookStub);
-      A.w(0xD51B4200u | S0); A.mov(1, LR, S1);
-      if (h->second->skipTo) { size_t go = A.cbz(1, 0, T1); fix.push_back({A.b(), h->second->skipTo, kind}); A.here(go); }
-      A.here(off1);
-    }
-    if (conflict) {  // reached with both flag layouts: emit one version per layout
-      st.kindConflicts++;
-      // SETcc and CMOVcc only read the flags, so they can have two versions like a jcc (compilers merge a cmp path and a comiss path
-      // into one "seta al"). Flags that are still needed after the instruction would reach the next one in either layout: not handled.
-      if (q.term || q.call || lo[i]) { miss(); continue; }
-      bool fall = i > 0 && nd[i - 1].next == q.rva && !nd[i - 1].term;
-      size_t over = 0;
-      if (fall && outKind(i - 1) == KInt) over = A.b();  // fallthrough carries integer flags: skip to the second version
+    auto cbranch = [&](int c, u32 t, u32 r) {
+      if (std::abs((int64_t)t - (int64_t)r) < 60000) fix.push_back({A.bc(c), t});
+      else { size_t s = A.bc(inv(c)); fix.push_back({A.b(), t}); A.here(s); }
+    };
+    auto emitJcc = [&](Node& q, ZydisMnemonic M, int kind) {
+      if (M == ZYDIS_MNEMONIC_JRCXZ || M == ZYDIS_MNEMONIC_JECXZ) { size_t s = A.cbz(M == ZYDIS_MNEMONIC_JRCXZ, 1, 1); fix.push_back({A.b(), q.target, kind}); A.here(s); return true; }
+      int cc = Emit::ccOf(M), c = cc < 0 ? -1 : Emit::map(kind, cc);
+      if (c == -1) return false;
+      size_t f0 = fix.size();
+      if (c >= 0) cbranch(c, q.target, q.rva);
+      else if (c == -2) { cbranch(EQ, q.target, q.rva); cbranch(VS, q.target, q.rva); }
+      else { size_t s1 = A.bc(EQ), s2 = A.bc(VS); fix.push_back({A.b(), q.target}); A.here(s1); A.here(s2); }
+      for (; f0 < fix.size(); f0++) fix[f0].kind = kind;
+      return true;
+    };
+    for (size_t i = from; i < to; i++) {
+      Node& q = nd[i];
       off[i] = u32(A.pos());
-      auto version = [&](int k) { int ko; return q.jcc ? emitJcc(q, M, k) : emitOne(A, x, q.rva, lo[i], k, ko); };
-      if (!version(KFp)) miss();
-      fix.push_back({A.b(), q.next});
-      if (over) A.here(over);
-      alt[q.rva] = A.pos();
-      if (!version(KInt)) miss();
-    }
-    else if (q.call || M == ZYDIS_MNEMONIC_JMP) {
-      if (!q.target) {
-        Emit e;
-        e.rva = q.rva; e.x = &x;
-        if (x.o[0].size != 64) { miss(); continue; }
-        int r = e.rv(x.o[0], 64, T1);
-        if (!e.ok) { miss(); continue; }
-        if (r != T1) e.a.mov(1, T1, r);
-        A.c.insert(A.c.end(), e.a.c.begin(), e.a.c.end());
+      if (bad[i]) { A.w(0xD4200000u | 0xBAD << 5); continue; }
+      decode(&image[q.rva], 15, x);
+      auto M = x.i.mnemonic;
+      int kind = ki[i] == KNone ? KInt : ki[i];
+      auto miss = [&] {
+        part.missing[ZydisMnemonicGetString(M)]++; part.unhandled++; part.missRva.push_back(q.rva);
+        A.movi(1, T1, q.rva); A.addsub(1, 0, 0, T1, IB, T1);
+        stubs.push_back({A.bl(), trapStub});
+      };
+      if (M == ZYDIS_MNEMONIC_CPUID || M == ZYDIS_MNEMONIC_PUSHFQ || M == ZYDIS_MNEMONIC_POPFQ) {  // the runtime emulates these, see rt_emu.cpp
+        u32 id = M == ZYDIS_MNEMONIC_CPUID ? 0xF001 : M == ZYDIS_MNEMONIC_PUSHFQ ? 0xF002 : 0xF003;
+        A.w(0xD53B4200u | S0); A.mov(1, S1, LR); A.movi(0, T1, 0x10000 + id);  // keep the flags and the return address
+        stubs.push_back({A.bl(), hookStub});
+        A.w(0xD51B4200u | S0); A.mov(1, LR, S1);
+        continue;
       }
-      if (!q.call) { if (q.target) fix.push_back({A.b(), q.target, outKind(i)}); else indirect(false); continue; }
-      if (q.next < (1 << 24)) { A.addsubi(1, 0, 0, S0, IB, q.next >> 12, 1); A.addsubi(1, 0, 0, S0, S0, q.next & 4095); }
-      else { A.movi(1, S0, q.next); A.addsub(1, 0, 0, S0, IB, S0); }
-      A.w(0xA9BF0000u | S0 << 10 | 31u << 5 | LR);  // host frame {lr, guest return address}: translated run-time code checks its returns against it (rt_dbt.cpp)
-      A.lsi(3, 0, 0, S0, RSP, -8, 3);
-      if (q.target) fix.push_back({A.bl(), q.target}); else indirect(true);
-      A.lsi(3, 0, 1, LR, 31, 16, 1);
-    } else if (M == ZYDIS_MNEMONIC_RET) {
-      u32 k = 8 + (x.i.operand_count_visible ? (u32)x.o[0].imm.value.u : 0);
-      if (k < 4096) A.addsubi(1, 0, 0, RSP, RSP, k);
-      A.w(RET);
-    } else if (q.jcc) {
-      if (!emitJcc(q, M, kind)) miss();
-    } else if (q.term) miss();
-    else { int ko; if (!emitOne(A, x, q.rva, lo[i], kind, ko)) miss(); }
-    if (!q.term && (i + 1 >= n || nd[i + 1].rva != q.next)) fix.push_back({A.b(), q.next, outKind(i)});
+      bool conflict = ki[i] == KBad && fr[i];
+      if (auto h = hookAt.find(q.rva); h != hookAt.end() && !conflict) {
+        A.lsu(3, 0, 1, T1, CX, 0x1B8); A.lsu(2, 0, 1, T1, T1, h->second->id * 4);
+        size_t off1 = A.cbz(0, 0, T1);
+        A.w(0xD53B4200u | S0); A.mov(1, S1, LR); A.movi(0, T1, 0x10000 + h->second->id);  // keep the flags and the return address
+        stubs.push_back({A.bl(), hookStub});
+        A.w(0xD51B4200u | S0); A.mov(1, LR, S1);
+        if (h->second->skipTo) { size_t go = A.cbz(1, 0, T1); fix.push_back({A.b(), h->second->skipTo, kind}); A.here(go); }
+        A.here(off1);
+      }
+      if (conflict) {  // reached with both flag layouts: emit one version per layout
+        part.conflicts++;
+        // SETcc and CMOVcc only read the flags, so they can have two versions like a jcc (compilers merge a cmp path and a comiss path
+        // into one "seta al"). Flags that are still needed after the instruction would reach the next one in either layout: not handled.
+        if (q.term || q.call || lo[i]) { miss(); continue; }
+        bool fall = i > 0 && nd[i - 1].next == q.rva && !nd[i - 1].term;
+        size_t over = 0;
+        if (fall && outKind(i - 1) == KInt) over = A.b();  // fallthrough carries integer flags: skip to the second version
+        off[i] = u32(A.pos());
+        auto version = [&](int k) { int ko; return q.jcc ? emitJcc(q, M, k) : emitOne(A, x, q.rva, lo[i], k, ko); };
+        if (!version(KFp)) miss();
+        fix.push_back({A.b(), q.next});
+        if (over) A.here(over);
+        alt[q.rva] = A.pos();
+        if (!version(KInt)) miss();
+      }
+      else if (q.call || M == ZYDIS_MNEMONIC_JMP) {
+        if (!q.target) {
+          Emit e;
+          e.rva = q.rva; e.x = &x;
+          if (x.o[0].size != 64) { miss(); continue; }
+          int r = e.rv(x.o[0], 64, T1);
+          if (!e.ok) { miss(); continue; }
+          if (r != T1) e.a.mov(1, T1, r);
+          A.c.insert(A.c.end(), e.a.c.begin(), e.a.c.end());
+        }
+        if (!q.call) { if (q.target) fix.push_back({A.b(), q.target, outKind(i)}); else indirect(false); continue; }
+        if (q.next < (1 << 24)) { A.addsubi(1, 0, 0, S0, IB, q.next >> 12, 1); A.addsubi(1, 0, 0, S0, S0, q.next & 4095); }
+        else { A.movi(1, S0, q.next); A.addsub(1, 0, 0, S0, IB, S0); }
+        A.w(0xA9BF0000u | S0 << 10 | 31u << 5 | LR);  // host frame {lr, guest return address}: translated run-time code checks its returns against it (rt_dbt.cpp)
+        A.lsi(3, 0, 0, S0, RSP, -8, 3);
+        if (q.target) fix.push_back({A.bl(), q.target}); else indirect(true);
+        A.lsi(3, 0, 1, LR, 31, 16, 1);
+      } else if (M == ZYDIS_MNEMONIC_RET) {
+        u32 k = 8 + (x.i.operand_count_visible ? (u32)x.o[0].imm.value.u : 0);
+        if (k < 4096) A.addsubi(1, 0, 0, RSP, RSP, k);
+        A.w(RET);
+      } else if (q.jcc) {
+        if (!emitJcc(q, M, kind)) miss();
+      } else if (q.term) miss();
+      else { int ko; if (!emitOne(A, x, q.rva, lo[i], kind, ko)) miss(); }
+      if (!q.term && (i + 1 >= n || nd[i + 1].rva != q.next)) fix.push_back({A.b(), q.next, outKind(i)});
+    }
+  });
+  {
+    size_t total = A.c.size();
+    for (auto& p : parts) total += p.A.c.size();
+    A.c.reserve(total + 4096);
+  }
+  {
+    size_t total = fix.size();
+    for (auto& p : parts) total += p.fix.size();
+    fix.reserve(total);
+  }
+  for (size_t pn = 0; pn < parts.size(); pn++) {
+    Part& p = parts[pn];
+    const size_t base = A.pos();
+    A.c.insert(A.c.end(), p.A.c.begin(), p.A.c.end());
+    std::vector<uint32_t>().swap(p.A.c);
+    for (auto& s : p.stubs) A.patch(base + s.first, s.second);
+    for (auto& f : p.fix) fix.push_back({base + f.at, f.rva, f.kind});
+    for (auto& a : p.alt) alt[a.first] = base + a.second;
+    for (size_t i = pn * kStep; i < std::min(n, (pn + 1) * kStep); i++) off[i] += (u32)base;
+    missRva.insert(missRva.end(), p.missRva.begin(), p.missRva.end());
+    for (auto& m : p.missing) st.missing[m.first] += m.second;
+    st.unhandled += p.unhandled; st.kindConflicts += p.conflicts;
+    p = Part();
   }
   for (auto& f : fix) {
     int j = idx(f.rva);

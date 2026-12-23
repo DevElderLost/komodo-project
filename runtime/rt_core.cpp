@@ -1,5 +1,6 @@
 #include "rt.h"
 #include <sys/mman.h>
+#include <algorithm>
 #include <atomic>
 #include <cstdarg>
 #include <cstdio>
@@ -286,7 +287,12 @@ bool rt_start(Recomp& r, std::string& err) {
   R = &r;
   u8* img = (u8*)host_reserve(Recomp::BASE, Recomp::SPAN);
   if ((u64)img != Recomp::BASE) { err = "cannot place the game image"; return false; }
-  memcpy(img, r.image.data(), r.image.size());
+  // Most of the image area holds nothing: copy only the pages with content, the others stay untouched (no memory used).
+  static const u8 zero[4096] = {};
+  for (size_t o = 0; o < r.image.size(); o += sizeof zero) {
+    size_t len = std::min(sizeof zero, r.image.size() - o);
+    if (memcmp(r.image.data() + o, zero, len)) memcpy(img + o, r.image.data() + o, len);
+  }
   g_table = (u32*)galloc((size_t)Recomp::SPAN * 4, 4096);
   for (auto& m : r.map) g_table[m.first] = m.second;
   size_t codeLen = (r.code.size() * 4 + 65535) & ~size_t(65535);  // whole pages: the Android host makes them read and execute only
@@ -302,6 +308,9 @@ bool rt_start(Recomp& r, std::string& err) {
     park_init((u64)code + (k + 1) * 4, (u64)code + codeLen + dynLen);
   }
   g_code = code;
+  // Both are in their final place now; the copies the translator made would stay in memory for the whole game.
+  std::vector<u8>().swap(r.image);
+  std::vector<uint32_t>().swap(r.code);
   reg_win(); reg_crt(); reg_shell(); reg_user(); reg_vulkan(); reg_net();
   if (rt_extra_reg) rt_extra_reg();
   g_count = new std::vector<std::atomic<u32>>(r.imports.size());

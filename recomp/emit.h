@@ -11,6 +11,10 @@ enum { T0 = 16, T1 = 17, S0 = 19, S1 = 20, S2 = 21, S3 = 22, S4 = 23, SF = 24, I
 struct Insn { ZydisDecodedInstruction i; ZydisDecodedOperand o[ZYDIS_MAX_OPERAND_COUNT]; };
 typedef ZydisDecodedOperand Op;
 bool decode(const uint8_t* p, size_t n, Insn& x);
+// Two halves of decode() for the passes that mostly need no operands (decoding those is about a quarter of a translation).
+// Without decodeOperands() x.o holds whatever was there before.
+bool decodeInsn(const uint8_t* p, size_t n, Insn& x, ZydisDecoderContext& ctx);
+bool decodeOperands(Insn& x, const ZydisDecoderContext& ctx);
 void flagsOf(const Insn& x, uint32_t& rd, uint32_t& wr, uint32_t& kill);
 
 struct Emit {

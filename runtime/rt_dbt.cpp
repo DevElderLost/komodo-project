@@ -29,6 +29,7 @@ ptrdiff_t g_dynDelta = 0;  // where the code is written, relative to where it ru
 
 void dbt_init(u8* code, u8* dyn, size_t cap, const Recomp& r) {
   g_stubs = code; g_dyn = dyn; g_dynCap = cap; g_dynUsed = 0; g_dispatchOff = r.dispatchOff; g_hookOff = r.hookOff;
+  g_blocks.reserve(1 << 16);  // no rehash while every thread waits for the lock
 }
 
 static bool isJccX(const Insn& x) { return x.i.meta.category == ZYDIS_CATEGORY_COND_BR; }
@@ -50,7 +51,10 @@ static constexpr u64 kFpFlags = 1ull << 63;
 
 static Block build(u64 key) {
   const u64 va = key & ~kFpFlags;
-  std::vector<Insn> xs; std::vector<u64> pcs;
+  // only called with g_dm held: the buffers are kept, an Insn is large and Mono makes many thousands of blocks
+  static std::vector<Insn> xs;
+  static std::vector<u64> pcs;
+  xs.clear(); pcs.clear(); xs.reserve(48); pcs.reserve(48);
   u64 pc = va;
   while (xs.size() < 48) {
     Insn x;
