@@ -84,6 +84,14 @@ public class MainActivity extends Activity {
     full.setOnCheckedChangeListener((v, on) -> sp.edit().putBoolean("fulllog", on).apply());
     root.addView(full);
 
+    Button env = new Button(this);
+    env.setText("Environment DXVK / Turnip");
+    env.setOnClickListener(v -> {
+      if (!hasAccess()) out.setText("Akses file belum diberikan. Tekan \"Beri akses semua file\" dulu.");
+      else EnvDialog.show(this, path.getText().toString().trim());
+    });
+    root.addView(env);
+
     modeInfo = new TextView(this);
     root.addView(modeInfo);
     path.addTextChangedListener(new TextWatcher() {

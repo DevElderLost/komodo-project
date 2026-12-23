@@ -153,6 +153,33 @@ static void onSignal(int s, siginfo_t* i, void* u) {
   _exit(139);
 }
 
+// env.txt in the game folder: one KEY=VALUE per line, # starts a comment (like the environment settings of Winlator).
+// DXVK sees them through GetEnvironmentVariable, Turnip through getenv: both run in this process.
+static void loadEnvFile(const std::string& path) {
+  FILE* f = fopen(path.c_str(), "r");
+  if (!f) return;
+  auto trim = [](std::string s) {
+    size_t a = s.find_first_not_of(" \t\r\n"), b = s.find_last_not_of(" \t\r\n");
+    return a == std::string::npos ? std::string() : s.substr(a, b - a + 1);
+  };
+  char line[1024];
+  bool first = true;
+  while (fgets(line, sizeof line, f)) {
+    std::string s = line;
+    if (first && s.compare(0, 3, "\xef\xbb\xbf") == 0) s.erase(0, 3);  // BOM of a Windows editor
+    first = false;
+    s = trim(s);
+    size_t eq = s.find('=');
+    if (s.empty() || s[0] == '#' || eq == std::string::npos) continue;
+    std::string k = trim(s.substr(0, eq)), v = trim(s.substr(eq + 1));
+    if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
+    if (k.empty()) continue;
+    setenv(k.c_str(), v.c_str(), 1);
+    rlog("env: %s=%s", k.c_str(), v.c_str());
+  }
+  fclose(f);
+}
+
 struct Start { std::string game, save, files; bool trace; std::string mode; };  // mode: "opengles" or "dxvk_<version>", see Mode.java
 static void* gameMain(void* p) {
   Start* st = (Start*)p;
@@ -171,6 +198,7 @@ static void* gameMain(void* p) {
   rlog("Durango port (komodo), game folder %s, screen %dx%d, log file %s", st->game.c_str(), g_screenW, g_screenH, logPath.c_str());
   cfg.gles = st->mode == "opengles";
   rlog("mode: %s", st->mode.c_str());
+  loadEnvFile(st->game + "/env.txt");  // before DXVK and the Vulkan driver are loaded; wins over the "full log" defaults
   std::string report;
   auto mods = findGameModules(st->game, report, cfg.gles);
   rlog("%s", report.c_str());

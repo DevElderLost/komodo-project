@@ -31,6 +31,9 @@ The stock driver of an Adreno 610 (Vulkan 1.1) is refused by DXVK ("Requested fe
 the files of a Winlator driver package (`meta.json` and the `.so` it names). The app copies them to its private folder (Android only loads libraries from there) and loads them with libadrenotools.
 The log says `custom Vulkan driver ... loaded` or `FAILED, using the driver of the phone`.
 
+### Environment (DXVK / Turnip)
+The button **Environment DXVK / Turnip** edits `env.txt` in the game folder (one `KEY=VALUE` per line). Works without Wine, Box64 or FEX: `DXVK_*` is read by DXVK, `TU_DEBUG`, `IR3_SHADER_DEBUG`, `FD_DEV_FEATURES` and `MESA_SHADER_CACHE_*` by Turnip. `WINE*`, `BOX64_*`, `FEX_*`, `WRAPPER_*` have no effect here. It takes effect at the next start of the game; the log lists what was set (`env: ...`).
+
 ### OpenGL ES renderer (experimental, without DXVK)
 Turn on the OpenGL ES switch in the app (it creates an empty file named `gles.txt` in the game folder). The game's `d3d11.dll`, `dxgi.dll` and the Turnip driver are then not used. Turn the switch off (or delete the file) to go back to DXVK.
 
