@@ -45,7 +45,7 @@ void rlog(const char* f, ...) {
   if (rt_log_sink) rt_log_sink(b);
 }
 static Recomp* R;
-static u32 g_noHooks[64] = {0, 1, 1, 1, 1, 1};  // 1 reader probe, 2..5 failed reads (only if host_android adds them)
+static u32 g_noHooks[64] = {0, 1, 1, 1, 1, 1, 1};  // 1 reader probe, 2..5 failed reads (only if host_android adds them)
 const Recomp& rt_recomp() { return *R; }
 static const u8* g_code;
 static u32* g_table;

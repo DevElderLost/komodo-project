@@ -172,14 +172,15 @@ static void* gameMain(void* p) {
   {  // probes (rt_emu.cpp), each only if the code at its place is the expected one
     static const struct { u32 rva; const char* code; u32 id; } probes[] = {
       {0x148706, "\x48\x83\x3b\x00", 1}, {0x397055, "\x8d\x48\x02\xeb", 2}, {0x39706e, "\x33\xd2\xb9\x02", 3},
-      {0x397217, "\xc7\x47\x40\x02", 4}, {0x3972ca, "\x48\x3b\x47\x30", 5}};
+      {0x397217, "\xc7\x47\x40\x02", 4}, {0x3972ca, "\x48\x3b\x47\x30", 5},
+      {0x55d562, "\x41\xff\x52\x18", 6}};
     for (auto& p : probes) {
       u32 at = g_rec.mods[1].rva + p.rva;
       if (!memcmp(&g_rec.image[at], p.code, 4)) { g_rec.hooks.push_back({at, 0, p.id}); rlog("probe %u: on", p.id); }
       else rlog("probe %u: off, other UnityPlayer.dll", p.id);
     }
   }
-  std::string cache = st->files + "/game_probe2_" + st->mode + ".cache";  // one per mode, so switching does not translate again every time
+  std::string cache = st->files + "/game_probe3_" + st->mode + ".cache";  // one per mode, so switching does not translate again every time
   if (g_rec.loadCache(cache)) rlog("translation: read from the cache");
   else {
     rlog("translation: no cache (%s), translating now (about 15 seconds)", g_rec.cacheWhy.c_str());

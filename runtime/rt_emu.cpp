@@ -138,6 +138,17 @@ static void logCommand(const char* what, u64 cmd, long long got) {
        (unsigned long long)q[6], got, *(const u32*)(cmd + 0x40), (unsigned long long)q[5], (unsigned)self()->err);
 }
 
+// The file read of UnityPlayer ends in a virtual call (probe 6, just before it: rcx the handler, r10 its class). The last
+// call of every thread is kept, to name the function that returned too little.
+static thread_local u64 g_lastRead[6];  // handler, class, function, rdx, r8, r9
+static void logHandler() {
+  const u64 base = Recomp::BASE + 0xb0000;
+  rlog("read handler %llx class UnityPlayer+%llx function UnityPlayer+%llx args %llx %llx %llx", (unsigned long long)g_lastRead[0],
+       (unsigned long long)(g_lastRead[1] - base), (unsigned long long)(g_lastRead[2] - base), (unsigned long long)g_lastRead[3],
+       (unsigned long long)g_lastRead[4], (unsigned long long)g_lastRead[5]);
+  dumpObject("h", g_lastRead[0], 1);
+}
+
 static void readerProbe(Ctx* c) {
   struct Read { u64 pos, cacher; u32 len; };
   static thread_local Read ring[64];
@@ -171,9 +182,15 @@ void rt_emulate(Ctx* c, u32 id) {
   switch (id) {
     case 1: readerProbe(c); break;
     case 2: logCommand("open failed (sync)", c->gpr[6], -1); break;
-    case 3: if (c->gpr[0] != ((const u64*)c->gpr[6])[6]) logCommand("short (sync)", c->gpr[6], (long long)c->gpr[0]); break;
+    case 3: if (c->gpr[0] != ((const u64*)c->gpr[6])[6]) { logCommand("short (sync)", c->gpr[6], (long long)c->gpr[0]); logHandler(); } break;
     case 4: logCommand("open failed (thread)", c->gpr[7], -1); break;
-    case 5: if (c->gpr[0] != ((const u64*)c->gpr[7])[6]) logCommand("short (thread)", c->gpr[7], (long long)c->gpr[0]); break;
+    case 5: if (c->gpr[0] != ((const u64*)c->gpr[7])[6]) { logCommand("short (thread)", c->gpr[7], (long long)c->gpr[0]); logHandler(); } break;
+    case 6: {
+      u64 cls = c->gpr[10], fn = greadable(cls + 0x18) ? *(const u64*)(cls + 0x18) : 0;
+      u64 v[6] = {c->gpr[1], cls, fn, c->gpr[2], c->gpr[8], c->gpr[9]};
+      memcpy(g_lastRead, v, sizeof v);
+      break;
+    }
     case 0xF001: cpuid(c); break;
     case 0xF002: c->gpr[4] -= 8; *(u64*)c->gpr[4] = 0x202 | t_idBit; break;                       // pushfq: IF and bit 1, no arithmetic flags
     case 0xF003: t_idBit = *(u64*)c->gpr[4] & 0x200000; c->gpr[4] += 8; break;                    // popfq
