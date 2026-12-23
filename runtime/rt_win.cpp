@@ -515,6 +515,9 @@ static void dumpSource(size_t n) {
   }
   if (!hits) rlog("source: no value near %zx behind the stack pointers", n);
 }
+void rt_dump_thread_reads(const char* tag) {
+  for (unsigned i = t_readCount > 12 ? t_readCount - 12 : 0; i < t_readCount; i++) printRead(tag, t_reads[i % 12]);
+}
 static void dumpReads(size_t n) {
   unsigned end = g_readCount, start = end > 24 ? end - 24 : 0;
   for (unsigned i = start; i < end; i++) printRead("read", g_reads[i % 24]);
@@ -835,12 +838,17 @@ static void reg_win2() {
   // OVERLAPPED: Internal (status), InternalHigh (bytes), Offset, OffsetHigh, hEvent
   DEF("ReadFile", [](u64 h, void* b, u32 n, u32* got, u8* ov) -> int {
     int fd = fdOf(h);
-    if (fd < 0) { self()->err = 6; return 0; }
+    if (fd < 0) {
+      static std::atomic<int> bad{0};
+      if (bad++ < 50) rlog("file: ReadFile on a handle that is not an open file: %llx (%u bytes)", (unsigned long long)h, n);
+      self()->err = 6; return 0;
+    }
     off_t at = ov ? (off_t)(*(u32*)(ov + 16) | (u64)*(u32*)(ov + 20) << 32) : 0;
     long long pos = ov ? (long long)at : (long long)lseek(fd, 0, SEEK_CUR);
     ssize_t r = ov ? pread(fd, b, n, at) : read(fd, b, n);
     if (r < 0 && ov && errno == ESPIPE) r = read(fd, b, n);
     noteRead(pathOf(h), pos, n, (long)r, b);
+    if (r < 0) fileFail("ReadFile", pathOf(h));
     if (r < 0) { self()->err = 5; return 0; }
     if (got) *got = (u32)r;
     if (!ov) return 1;

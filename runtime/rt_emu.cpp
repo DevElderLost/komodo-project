@@ -1,4 +1,6 @@
 // Instructions the translator hands to the runtime. Registers are in Ctx (gpr[0..15] = rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8..r15).
+#include <unistd.h>
+#include <string.h>
 #include "rt.h"
 #include <cmath>
 #include <cstring>
@@ -149,6 +151,39 @@ static void logHandler() {
   dumpObject("h", g_lastRead[0], 1);
 }
 
+// A block read of UnityPlayer that returns too little is not checked by its block reader, which then parses old bytes
+// (crash "guest heap exhausted": the string length was "init"). Do the read again; if it still fails, clear the part
+// that was not filled. Returns true when the guest has to go back and read again (Hook::skipTo).
+static bool retryRead(u64 cmd, long long got, const char* what) {
+  static thread_local u64 last;
+  static thread_local int tries;
+  if (!greadable(cmd) || !greadable(cmd + 0x47)) return false;
+  const u64* q = (const u64*)cmd;
+  u64 buf = q[5], want = q[6];
+  if ((u64)got == want) {
+    if (last == cmd) rlog("async read %s: complete after %d retries", what, tries);
+    last = 0;
+    return false;
+  }
+  if (last != cmd) {
+    last = cmd;
+    tries = 0;
+    logCommand(what, cmd, got);
+    logHandler();
+    rt_dump_thread_reads("before short read");
+  }
+  if (tries < 3) {
+    usleep(10000 * ++tries);
+    return true;
+  }
+  last = 0;
+  if (got >= 0 && (u64)got < want && want <= 0x1000000 && greadable(buf) && greadable(buf + want - 1)) {
+    memset((void*)(buf + got), 0, want - got);
+    rlog("async read %s: still short after 3 retries (got %lld of %llu), rest of the buffer cleared", what, got, (unsigned long long)want);
+  }
+  return false;
+}
+
 static void readerProbe(Ctx* c) {
   struct Read { u64 pos, cacher; u32 len; };
   static thread_local Read ring[64];
@@ -179,12 +214,13 @@ static void readerProbe(Ctx* c) {
 }
 
 void rt_emulate(Ctx* c, u32 id) {
+  c->skip = 0;  // a hook sets it to go on at Hook::skipTo; the dispatcher leaves an old address in it
   switch (id) {
     case 1: readerProbe(c); break;
     case 2: logCommand("open failed (sync)", c->gpr[6], -1); break;
-    case 3: if (c->gpr[0] != ((const u64*)c->gpr[6])[6]) { logCommand("short (sync)", c->gpr[6], (long long)c->gpr[0]); logHandler(); } break;
+    case 3: c->skip = retryRead(c->gpr[6], (long long)c->gpr[0], "short (sync)"); break;
     case 4: logCommand("open failed (thread)", c->gpr[7], -1); break;
-    case 5: if (c->gpr[0] != ((const u64*)c->gpr[7])[6]) { logCommand("short (thread)", c->gpr[7], (long long)c->gpr[0]); logHandler(); } break;
+    case 5: c->skip = retryRead(c->gpr[7], (long long)c->gpr[0], "short (thread)"); break;
     case 6: {
       u64 cls = c->gpr[10], fn = greadable(cls + 0x18) ? *(const u64*)(cls + 0x18) : 0;
       u64 v[6] = {c->gpr[1], cls, fn, c->gpr[2], c->gpr[8], c->gpr[9]};

@@ -58,6 +58,7 @@ void host_code_rwx(u8* p, size_t n);  // memory that is written and executed (tr
 void dbt_init(u8* code, u8* dyn, size_t cap, const Recomp& r);
 extern "C" void rt_dispatch(Ctx* c, u64 va);
 void rt_guest_out(int fd, const char* p, size_t n);
+void rt_dump_thread_reads(const char* tag);  // the last file reads of this thread, into the log
 void rt_emulate(Ctx* c, u32 id);  // instructions that the translator leaves to the runtime (cpuid, pushfq, popfq)
 
 // ---- Win64 calling convention glue: plain typed lambdas become shims
