@@ -47,6 +47,8 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     FrameLayout root = new FrameLayout(this);
     SurfaceView sv = new SurfaceView(this);
     sv.getHolder().addCallback(this);
+    // The game sees a 960x544 screen and Android scales the picture up; touch positions are relative, so they need no change.
+    if (getIntent().getBooleanExtra("res960", false)) sv.getHolder().setFixedSize(960, 544);
     root.addView(sv);
     log = new TextView(this);
     log.setTypeface(Typeface.MONOSPACE);

@@ -72,6 +72,12 @@ public class MainActivity extends Activity {
     gles.setOnCheckedChangeListener((v, on) -> { if (!syncing) setGles(on); });
     root.addView(gles);
 
+    Switch low = new Switch(this);
+    low.setText("Resolusi render 960x544 (mati = default layar)");
+    low.setChecked(sp.getBoolean("res960", false));
+    low.setOnCheckedChangeListener((v, on) -> sp.edit().putBoolean("res960", on).apply());
+    root.addView(low);
+
     modeInfo = new TextView(this);
     root.addView(modeInfo);
     path.addTextChangedListener(new TextWatcher() {
@@ -88,6 +94,7 @@ public class MainActivity extends Activity {
       Intent i = new Intent(this, GameActivity.class);
       i.putExtra("dir", path.getText().toString().trim());
       i.putExtra("mode", Mode.of(path.getText().toString().trim()));
+      i.putExtra("res960", low.isChecked());
       startActivity(i);
     });
     root.addView(play);
