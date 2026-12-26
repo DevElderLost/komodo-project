@@ -470,7 +470,16 @@ void reg_win() {
   });
   DEF("ExitThread", [](u32 code) { rt_exit_thread(code); });
   DEF("FreeLibraryAndExitThread", [](u64, u32 code) { rt_exit_thread(code); });
-  DEF("GetExitCodeThread", [](u64 h, u32* c) -> int { Obj* o = getObj(h); if (!o) return 0; *c = o->sig ? o->exitCode : 259; return 1; });
+  // A thread that ended must not be reported as running (259): Mono's garbage collector then tries to suspend it,
+  // SuspendThread fails, and it asks again for ever (the game froze). That includes threads that were not made by
+  // CreateThread, whose object is never signalled.
+  DEF("GetExitCodeThread", [](u64 h, u32* c) -> int {
+    Obj* o = getObj(h);
+    if (!o) return 0;
+    std::lock_guard<std::mutex> l(o->m);
+    *c = o->sig ? o->exitCode : o->th && !o->th->park.alive ? 0 : 259;
+    return 1;
+  });
   DEF("SetThreadPriority", [](u64, int) -> int { return 1; });
   DEF("SetThreadAffinityMask", [](u64, u64) -> u64 { return 1; });
   DEF("GetThreadPriority", [](u64) -> int { return 0; });

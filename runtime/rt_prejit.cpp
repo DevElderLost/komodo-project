@@ -128,5 +128,11 @@ void rt_prejit_start(const std::string& gameDir) {
   fclose(f);
   if (names.empty()) names.push_back("Assembly-CSharp");
   rlog("prejit: on");
-  std::thread(prejit, gameDir, names, pause).detach();
+  // The thread stays after its work: Mono's garbage collector knows it since mono_thread_attach and suspends it with the
+  // others, which needs a thread that exists. It rests in native code, where that is always possible.
+  std::thread([gameDir, names, pause] {
+    prejit(gameDir, names, pause);
+    HostScope host(&self()->park);
+    for (;;) rest(60000);
+  }).detach();
 }
