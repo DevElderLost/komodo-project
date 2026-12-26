@@ -78,6 +78,12 @@ public class MainActivity extends Activity {
     low.setOnCheckedChangeListener((v, on) -> sp.edit().putBoolean("res960", on).apply());
     root.addView(low);
 
+    Switch wide = new Switch(this);
+    wide.setText("Layar penuh / wide (mati = 16:9)");
+    wide.setChecked(sp.getBoolean("wide", true));
+    wide.setOnCheckedChangeListener((v, on) -> sp.edit().putBoolean("wide", on).apply());
+    root.addView(wide);
+
     Switch full = new Switch(this);
     full.setText("Semua log (diagnostik, lebih lambat)");
     full.setChecked(sp.getBoolean("fulllog", false));
@@ -113,6 +119,7 @@ public class MainActivity extends Activity {
       i.putExtra("dir", path.getText().toString().trim());
       i.putExtra("mode", Mode.of(path.getText().toString().trim()));
       i.putExtra("res960", low.isChecked());
+      i.putExtra("wide", wide.isChecked());
       i.putExtra("trace", full.isChecked());
       startActivity(i);
     });
