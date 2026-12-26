@@ -1,4 +1,5 @@
 #include "rt.h"
+#include <thread>
 #include <sys/mman.h>
 #include <algorithm>
 #include <atomic>
@@ -95,6 +96,8 @@ void* galloc(size_t n, size_t align) {
   Hdr* h = (Hdr*)g_cur;
   h->size = n; h->cls = c; h->magic = 0x6EA9;
   g_cur += sz + 16;
+  // one line for every further GB, so a log shows how fast the heap fills up
+  if (static size_t told = 1; (size_t)(g_cur - (u8*)ARENA) >> 30 > told) { told = (size_t)(g_cur - (u8*)ARENA) >> 30; rlog("guest heap: %zu GB of %zu handed out", told, ARENA_SIZE >> 30); }
   return h + 1;
 }
 size_t gsize(void* p) { Hdr* h = (Hdr*)p - 1; return h->magic == 0xA11A11A1 ? h->cls : (size_t)h->size; }
@@ -135,34 +138,74 @@ static u32 tlsCallbacks(u32 reason) {
   }
   return 0;
 }
+// The guest memory of a thread (context, 2 MB stack, TEB, TLS). The heap never gives address space back, so what a
+// thread that ended leaves behind goes to the next new thread: without this the 8 GB were used up after about 3000
+// threads and the game ended with "guest heap exhausted (2101280 bytes requested)" while playing.
+namespace {
+struct ThreadMem { Ctx* ctx; u8* stack; u8* teb; u64* slots; u64* moreSlots; std::vector<u8*> tls; };
+std::mutex g_spareM;
+std::vector<ThreadMem> g_spare;
+std::atomic<u32> g_threadsEver{0}, g_threadsFresh{0};
+struct ThreadExit {  // runs when the host thread ends, however it ends
+  Thread* t = nullptr;
+  ThreadMem mem{};
+  ~ThreadExit() {
+    if (!t) return;
+    if (t->park.alive) park_detach(&t->park);
+    mem.moreSlots = *(u64**)(mem.teb + 0x1780);  // made on first use (rt_win.cpp)
+    std::lock_guard<std::mutex> l(g_spareM);
+    g_spare.push_back(mem);
+  }
+};
+thread_local ThreadExit t_exit;
+}  // namespace
+
 Thread* self() {
   if (t_self) return t_self;
   Thread* t = new Thread{};
   t_self = t;
   t->id = g_tid++;
-  t->ctx = (Ctx*)galloc(4096, 4096);
-  memset(t->ctx, 0, 4096);
   const size_t SS = 2 << 20;
-  t->stack = (u8*)galloc(SS, 4096);
-  t->teb = (u8*)galloc(0x2000, 4096);
+  ThreadMem mem{};
+  {
+    std::lock_guard<std::mutex> l(g_spareM);
+    if (!g_spare.empty()) { mem = std::move(g_spare.back()); g_spare.pop_back(); }
+  }
+  if (!mem.ctx) {
+    mem.ctx = (Ctx*)galloc(4096, 4096);
+    mem.stack = (u8*)galloc(SS, 4096);
+    mem.teb = (u8*)galloc(0x2000, 4096);
+    mem.slots = (u64*)galloc(64 * 8);
+    g_threadsFresh++;
+  }
+  if (const u32 ever = ++g_threadsEver; ever % 200 == 0) rlog("threads: %u started, %u stacks in use", ever, g_threadsFresh.load());
+  t->ctx = mem.ctx;
+  memset(t->ctx, 0, 4096);
+  t->stack = mem.stack;
+  t->teb = mem.teb;
   memset(t->teb, 0, 0x2000);
   *(u64*)(t->teb + 0x08) = (u64)t->stack + SS;
   *(u64*)(t->teb + 0x10) = (u64)t->stack;
   *(u64*)(t->teb + 0x30) = (u64)t->teb;
   *(u64*)(t->teb + 0x48) = t->id;
-  u64* slots = (u64*)galloc(64 * 8);
+  u64* slots = mem.slots;
   memset(slots, 0, 64 * 8);
   *(u64*)(t->teb + 0x58) = (u64)slots;
+  if (mem.moreSlots) { memset(mem.moreSlots, 0, 1024 * 8); *(u64**)(t->teb + 0x1780) = mem.moreSlots; }
   int ix = 0;
+  size_t nth = 0;
   for (auto& m : R->mods) {
     if (!m.tls) continue;
     u64* d = (u64*)(Recomp::BASE + m.tls);
     size_t n = d[1] - d[0], z = (u32)d[4];
-    u8* b = (u8*)galloc(n + z + 16);
+    if (nth == mem.tls.size()) mem.tls.push_back((u8*)galloc(n + z + 16));
+    u8* b = mem.tls[nth++];
     memcpy(b, (void*)d[0], n); memset(b + n, 0, z);
     slots[ix] = (u64)b;
     *(u32*)d[2] = ix++;
   }
+  t_exit.t = t;
+  t_exit.mem = std::move(mem);
   Ctx* c = t->ctx;
   park_attach(&t->park, c->gpr);
   c->teb = (u64)t->teb;
@@ -328,6 +371,14 @@ bool rt_start(Recomp& r, std::string& err) {
     rlog("started %s", r.mods[k].path.c_str());
   }
   rt_prejit_start(cfg.gameDir);  // does nothing without prejit.txt
+  if (getenv("THREADTEST")) {
+    u64 fn = module_export(module_base("mono.dll"), "mono_get_root_domain");
+    for (int i = 1; i <= atoi(getenv("THREADTEST")); i++) {
+      std::thread([fn] { guest_call(fn); }).join();
+      if (i % 1000 == 0) { u8* p = (u8*)galloc(16); rlog("test: %d threads, heap handed out %zu MB", i, (size_t)(p - (u8*)ARENA) >> 20); }
+    }
+    rt_exit(0);
+  }
   u64 code0 = guest_call(Recomp::BASE + r.mods[0].entry);
   rlog("game returned %llu", (unsigned long long)code0);
   return true;
